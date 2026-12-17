@@ -1,381 +1,204 @@
-﻿# PSWorkbench:Title=Сбор и сортировка списка папок
-# PSWorkbench:Target=Directory
+﻿# PSWorkbench:Title=Список имён папок
+# PSWorkbench:Target=Folder
 <#
 .SYNOPSIS
-    Собирает имена директорий (с телефона по MTP или с компьютера) либо сортирует список папок по полным путям.
-
+    Собирает имена папок и упорядочивает их по путям в другом каталоге.
 .DESCRIPTION
-    Работает в двух взаимоисключающих режимах:
-    1) Сбор (базовый режим): получает имена подпапок из указанной директории на ПК или на подключённом по USB телефоне (MTP) и сохраняет их в текстовый файл (UTF-8 BOM).
-    2) Обработка (-Process): читает файл со списком имён папок, рекурсивно ищет их в указанном каталоге на ПК и перезаписывает файл с сортировкой по полным путям:
-       спецсимволы -> цифры (0-9) -> английский алфавит -> русский алфавит (Ё после Е) -> другие алфавиты.
-
-.PARAMETER Path
-    В режиме сбора — локальный путь на ПК или путь из Проводника на телефоне (например: "Этот компьютер\realme 13 Pro 5G\Внутренняя память\Ringtones").
-    В режиме обработки (-Process) — локальная директория для рекурсивного поиска папок из списка.
-
-.PARAMETER FilePath
-    Путь к текстовому файлу списка (в режиме сбора создаётся или перезаписывается; в режиме обработки читается и обновляется).
-
-.PARAMETER Mobile
-    Источник данных при сборе: True — телефон (MTP через Shell.Application), False — локальный компьютер.
-
+    Поддерживает файловую систему и папки MTP-устройств, доступных через
+    «Этот компьютер» в Проводнике Windows. Сопоставление имён выполняется
+    без учёта регистра. При совпадении имён в SortPath выбирается первый
+    найденный путь; порядок обхода может зависеть от источника.
+    Не найденные в SortPath имена сортируются по собственному имени.
+.PARAMETER SourcePath
+    Каталог, из которого собираются имена папок.
+.PARAMETER SortPath
+    Каталог, в котором рекурсивно ищутся соответствующие имена.
+.PARAMETER OutputFile
+    Файл для списка имён в кодировке UTF-8 с BOM.
 .PARAMETER Recurse
-    Рекурсивный обход всех вложенных папок в режиме сбора.
-
-.PARAMETER Process
-    Переключает скрипт в режим обработки и сортировки списка папок.
-
-.PARAMETER ShowHelp
-    Выводит краткую справку по параметрам и примерам запуска.
-
+    Собирать имена из всех вложенных папок.
+.PARAMETER LeafOnly
+    Собирать только конечные папки. Подразумевает -Recurse.
+.PARAMETER Unique
+    Оставлять по одному вхождению каждого имени после сортировки.
+.PARAMETER IncludeRootIfLeaf
+    Включить имя SourcePath, если в источнике нет вложенных папок.
+.PARAMETER Force
+    Разрешить перезапись существующего файла результата.
 .EXAMPLE
-    .\GetFolderNames.ps1 -Path "Этот компьютер\Path" -FilePath ".\folders.txt" -Mobile True
-
-.EXAMPLE
-    .\GetFolderNames.ps1 -Path "D:\Archive" -FilePath ".\folders.txt" -Mobile False -Recurse
-
-.EXAMPLE
-    .\GetFolderNames.ps1 -Process -Path "D:\Target" -FilePath ".\folders.txt"
+    .\GetFolderNames.ps1 -SourcePath 'Этот компьютер\Телефон\Внутренняя память\Music' -SortPath 'D:\Backup\Music' -OutputFile '.\sorted.txt' -LeafOnly -Unique
 #>
-
-[CmdletBinding(DefaultParameterSetName = 'Collect')]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [Parameter(ParameterSetName = 'Collect', Mandatory = $true, Position = 0)]
-    [Parameter(ParameterSetName = 'Process', Mandatory = $true, Position = 0)]
-    [Alias('SearchPath')]
-    [string]$Path,
-
-    [Parameter(ParameterSetName = 'Collect', Mandatory = $true, Position = 1)]
-    [Parameter(ParameterSetName = 'Process', Mandatory = $true, Position = 1)]
-    [Alias('OutputFile', 'InputFile', 'ListFile')]
-    [string]$FilePath,
-
-    [Parameter(ParameterSetName = 'Collect')]
-    [ValidateSet('True', 'False')]
-    [string]$Mobile = 'False',
-
-    [Parameter(ParameterSetName = 'Collect')]
+    [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string]$SourcePath,
+    [Parameter(Mandatory, Position = 1)][ValidateNotNullOrEmpty()][string]$SortPath,
+    [Parameter(Mandatory, Position = 2)][ValidateNotNullOrEmpty()][string]$OutputFile,
     [switch]$Recurse,
-
-    [Parameter(ParameterSetName = 'Process', Mandatory = $true)]
-    [Alias('Sort')]
-    [switch]$Process,
-
-    [Parameter(ParameterSetName = 'Help', Mandatory = $true)]
-    [Alias('h')]
-    [switch]$ShowHelp
+    [switch]$LeafOnly,
+    [switch]$Unique,
+    [switch]$IncludeRootIfLeaf,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 
-if ($PSCmdlet.ParameterSetName -eq 'Help') {
-    Write-Output @"
-=== Сбор и сортировка списка папок ===
-
-Режимы работы:
-  1) Сбор (базовый режим) — сохраняет имена папок в текстовый файл.
-  2) Обработка (-Process) — ищет папки из файла в каталоге и сортирует список по полным путям.
-
-Параметры:
-  -Path        Путь к директории (на ПК, на телефоне MTP или каталог поиска для -Process).
-  -FilePath    Путь к txt-файлу списка (алиасы: -OutputFile, -InputFile, -ListFile).
-  -Mobile      True (телефон по MTP) или False (компьютер). Только в режиме сбора.
-  -Recurse     Обход вложенных папок. Только в режиме сбора.
-  -Process     Запуск режима обработки и сортировки (алиас: -Sort).
-  -ShowHelp    Показать эту справку (алиас: -h).
-
-Порядок сортировки (-Process):
-  1. Спецсимволы
-  2. Цифры (0-9)
-  3. Английский алфавит (A-Z, без учёта регистра)
-  4. Русский алфавит (А-Я, Ё после Е, без учёта регистра)
-  5. Другие алфавиты (без учёта регистра)
-
-Примеры:
-  .\GetFolderNames.ps1 -Path "Этот компьютер\Path" -FilePath ".\list.txt" -Mobile True
-  .\GetFolderNames.ps1 -Path "D:\Music" -FilePath ".\list.txt" -Mobile False -Recurse
-  .\GetFolderNames.ps1 -Process -Path "D:\Target" -FilePath ".\list.txt"
-"@
-    exit 0
+function Get-SourceKind {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Container) { return 'FS' }
+    if ([System.IO.Path]::IsPathRooted($Path) -or $Path.StartsWith('.')) {
+        throw "Каталог файловой системы не найден: $Path"
+    }
+    $normalized = $Path.Trim().Replace('/', '\')
+    if ($normalized -match '^(Этот компьютер|This PC)\\') { return 'MTP' }
+    throw "Путь не найден. Для MTP укажите путь вида 'Этот компьютер\Устройство\Папка': $Path"
 }
 
-function Write-Step {
-    param([Parameter(Mandatory = $true)][string]$Message)
-    Write-Output ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $Message)
+function Get-OrderKey {
+    param([string]$Value)
+    $builder = [System.Text.StringBuilder]::new()
+    foreach ($character in $Value.ToCharArray()) {
+        $code = [int][char]::ToUpperInvariant($character)
+        if ($code -ge 0x0410 -and $code -le 0x042F) {
+            $group = 3; $weight = ($code - 0x0410) * 2
+            if ($code -gt 0x0415) { $weight++ }
+        } elseif ($code -eq 0x0401) {
+            $group = 3; $weight = 11
+        } elseif ($code -ge 65 -and $code -le 90) {
+            $group = 2; $weight = $code - 65
+        } elseif ($code -ge 48 -and $code -le 57) {
+            $group = 1; $weight = $code - 48
+        } else {
+            $group = 0; $weight = $code
+        }
+        [void]$builder.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '{0}{1:D6}', $group, $weight)
+    }
+    return $builder.ToString()
 }
 
-function Get-MtpFolderNames {
-    param(
-        [Parameter(Mandatory = $true)] $Folder,
-        [bool]$DoRecurse,
-        [Parameter(Mandatory = $true)] [System.Collections.Generic.List[string]]$List
-    )
-    foreach ($item in $Folder.Items()) {
-        if ($item.IsFolder) {
-            $List.Add($item.Name)
-            if ($DoRecurse) {
-                $subFolder = $item.GetFolder
-                if ($null -ne $subFolder) {
-                    Get-MtpFolderNames -Folder $subFolder -DoRecurse $true -List $List
-                }
+function Open-MtpFolder {
+    param([string]$Path)
+    if (-not $IsWindows -and $PSVersionTable.PSVersion.Major -ge 6) {
+        throw 'MTP через Windows Shell поддерживается только в Windows.'
+    }
+    $segments = @($Path.Trim().Replace('/', '\').Split('\') | Where-Object { $_ })
+    if ($segments.Count -gt 0 -and $segments[0] -in @('Этот компьютер', 'This PC')) {
+        $segments = @($segments | Select-Object -Skip 1)
+    }
+    if ($segments.Count -eq 0) { throw "Не указано имя MTP-устройства: $Path" }
+    $shell = $null
+    try {
+        $shell = New-Object -ComObject Shell.Application
+        $computer = $shell.NameSpace(17)
+        if ($null -eq $computer) { throw 'Не удалось открыть «Этот компьютер» через Windows Shell.' }
+        $device = @($computer.Items() | Where-Object { $_.IsFolder -and $_.Name -eq $segments[0] } | Select-Object -First 1)
+        if ($device.Count -eq 0) { throw "MTP-устройство не найдено: $($segments[0])" }
+        $folder = $device[0].GetFolder
+        foreach ($segment in @($segments | Select-Object -Skip 1)) {
+            $child = @($folder.Items() | Where-Object { $_.IsFolder -and $_.Name -eq $segment } | Select-Object -First 1)
+            if ($child.Count -eq 0) { throw "Папка MTP не найдена: $segment ($Path)" }
+            $folder = $child[0].GetFolder
+        }
+        return @{ Shell = $shell; Folder = $folder; RootName = $segments[-1] }
+    } catch {
+        if ($null -ne $shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+        throw
+    }
+}
+
+function Get-MtpFolders {
+    param($Folder, [string]$BasePath, [switch]$Recursive)
+    $pending = [System.Collections.Generic.Stack[object]]::new()
+    $pending.Push(@{ Folder = $Folder; Path = $BasePath })
+    while ($pending.Count -gt 0) {
+        $entry = $pending.Pop()
+        $children = @($entry.Folder.Items() | Where-Object { $_.IsFolder })
+        foreach ($child in $children) {
+            $childPath = $entry.Path.TrimEnd('\') + '\' + $child.Name
+            $childFolder = $child.GetFolder
+            $hasChildren = $false
+            if ($Recursive) {
+                $hasChildren = @($childFolder.Items() | Where-Object { $_.IsFolder } | Select-Object -First 1).Count -gt 0
             }
+            [pscustomobject]@{ Name = $child.Name; FullName = $childPath; IsLeaf = -not $hasChildren }
+            if ($Recursive) { $pending.Push(@{ Folder = $childFolder; Path = $childPath }) }
         }
     }
 }
 
-function Get-SortKey {
-    param([string]$Text)
-
-    $sb = New-Object System.Text.StringBuilder ([Math]::Max(16, $Text.Length * 6))
-    foreach ($ch in $Text.ToCharArray()) {
-        $c = [int]$ch
-
-        if ($c -ge 0x0030 -and $c -le 0x0039) {
-            # Группа 1: цифры 0-9
-            [void]$sb.AppendFormat('1{0:D5}', $c - 0x0030)
-        }
-        elseif ($c -ge 0x0041 -and $c -le 0x005A) {
-            # Группа 2: английский алфавит A-Z
-            [void]$sb.AppendFormat('2{0:D5}', $c - 0x0041)
-        }
-        elseif ($c -ge 0x0061 -and $c -le 0x007A) {
-            # Группа 2: английский алфавит a-z
-            [void]$sb.AppendFormat('2{0:D5}', $c - 0x0061)
-        }
-        elseif ($c -ge 0x0410 -and $c -le 0x0415) {
-            # Группа 3: русский алфавит А-Е (0..5)
-            [void]$sb.AppendFormat('3{0:D5}', $c - 0x0410)
-        }
-        elseif ($c -ge 0x0430 -and $c -le 0x0435) {
-            # Группа 3: русский алфавит а-е (0..5)
-            [void]$sb.AppendFormat('3{0:D5}', $c - 0x0430)
-        }
-        elseif ($c -eq 0x0401 -or $c -eq 0x0451) {
-            # Группа 3: Ё / ё (6 — строго после Е и перед Ж)
-            [void]$sb.AppendFormat('3{0:D5}', 6)
-        }
-        elseif ($c -ge 0x0416 -and $c -le 0x042F) {
-            # Группа 3: русский алфавит Ж-Я (7..32)
-            [void]$sb.AppendFormat('3{0:D5}', ($c - 0x0410) + 1)
-        }
-        elseif ($c -ge 0x0436 -and $c -le 0x044F) {
-            # Группа 3: русский алфавит ж-я (7..32)
-            [void]$sb.AppendFormat('3{0:D5}', ($c - 0x0430) + 1)
-        }
-        elseif ([char]::IsLetter($ch)) {
-            # Группа 4: любые другие алфавиты (без учёта регистра)
-            $lower = [int][char]::ToLowerInvariant($ch)
-            [void]$sb.AppendFormat('4{0:D5}', $lower)
-        }
-        else {
-            # Группа 0: спецсимволы и прочие небуквенные символы
-            [void]$sb.AppendFormat('0{0:D5}', $c)
-        }
-    }
-    return $sb.ToString()
-}
-
-$utf8Bom = New-Object System.Text.UTF8Encoding($true)
-$resolvedFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FilePath)
-
-# СБОР ИМЁН ДИРЕКТОРИЙ (ПК или телефон по MTP)
-if ($PSCmdlet.ParameterSetName -eq 'Collect') {
-    $isMobile = ($Mobile -ieq 'True')
-    $names = New-Object 'System.Collections.Generic.List[string]'
-
-    Write-Step ("=== Режим сбора ({0}) ===" -f $(if ($isMobile) { 'Телефон / MTP' } else { 'Компьютер' }))
-    Write-Step ("Источник:   {0}" -f $Path)
-    Write-Step ("Файл итога: {0}" -f $resolvedFile)
-    Write-Step ("Рекурсия:   {0}" -f $(if ($Recurse) { 'Да' } else { 'Нет' }))
-
-    if ($isMobile) {
-        # --- Сбор с телефона по MTP ---
-        $parts = @($Path -split '[\\/]' | Where-Object { $_ -ne '' })
-        if ($parts.Count -gt 0 -and ($parts[0] -ieq 'Этот компьютер' -or $parts[0] -ieq 'This PC')) {
-            if ($parts.Count -gt 1) {
-                $parts = @($parts[1..($parts.Count - 1)])
-            } else {
-                $parts = @()
+function Get-DirectoryEntries {
+    param([string]$Path, [string]$Kind, [switch]$Recursive)
+    if ($Kind -eq 'FS') {
+        $options = @{ LiteralPath = $Path; Directory = $true; Force = $true; ErrorAction = 'Stop' }
+        if ($Recursive) { $options.Recurse = $true }
+        foreach ($directory in Get-ChildItem @options) {
+            $leaf = $true
+            if ($Recursive) {
+                $leaf = $null -eq (Get-ChildItem -LiteralPath $directory.FullName -Directory -Force -ErrorAction Stop | Select-Object -First 1)
             }
-        }
-
-        if ($parts.Count -lt 1) {
-            Write-Error "Некорректный MTP-путь: $Path"
-            exit 1
-        }
-
-        $deviceName = $parts[0]
-        $subPath = if ($parts.Count -gt 1) { @($parts[1..($parts.Count - 1)]) } else { @() }
-
-        $shell = $null
-        try {
-            $shell = New-Object -ComObject Shell.Application
-            $device = $shell.NameSpace(17).Items() |
-                      Where-Object { $_.Name -eq $deviceName -and $_.IsFolder } |
-                      Select-Object -First 1
-
-            if (-not $device) {
-                Write-Error "Устройство не найдено: '$deviceName'. Проверьте, что телефон подключён по USB и разблокирован."
-                exit 1
-            }
-
-            $current = $device.GetFolder
-            foreach ($seg in $subPath) {
-                $next = $current.Items() |
-                        Where-Object { $_.Name -eq $seg -and $_.IsFolder } |
-                        Select-Object -First 1
-                if (-not $next) {
-                    Write-Error "Папка не найдена на устройстве: '$seg' (в пути: $Path)"
-                    exit 1
-                }
-                $current = $next.GetFolder
-            }
-
-            Write-Step "Сканирование директорий на устройстве..."
-            Get-MtpFolderNames -Folder $current -DoRecurse:$Recurse.IsPresent -List $names
-        }
-        finally {
-            if ($null -ne $shell) {
-                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
-                [GC]::Collect()
-                [GC]::WaitForPendingFinalizers()
-            }
-        }
-    }
-    else {
-        # --- Сбор с локального компьютера ---
-        $resolvedSource = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-        if (-not (Test-Path -LiteralPath $resolvedSource -PathType Container)) {
-            Write-Error "Директория не найдена: $resolvedSource"
-            exit 1
-        }
-
-        Write-Step "Сканирование локальных директорий..."
-        $gciParams = @{
-            LiteralPath = $resolvedSource
-            Directory = $true
-            ErrorAction = 'SilentlyContinue'
-        }
-        if ($Recurse) {
-            $gciParams['Recurse'] = $true
-        }
-
-        foreach ($dir in (Get-ChildItem @gciParams)) {
-            $names.Add($dir.Name)
-        }
-    }
-
-    $outDir = Split-Path -Parent $resolvedFile
-    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
-        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-    }
-
-    [System.IO.File]::WriteAllLines($resolvedFile, [string[]]$names, $utf8Bom)
-
-    Write-Output ""
-    Write-Output "=== Итог сбора ==="
-    Write-Output ("Найдено директорий: {0}" -f $names.Count)
-    Write-Output ("Список сохранён:    {0}" -f $resolvedFile)
-    exit 0
-}
-
-# РЕЖИМ 2: ПОИСК ПОЛНЫХ ПУТЕЙ И СОРТИРОВКА ФАЙЛА
-if ($PSCmdlet.ParameterSetName -eq 'Process') {
-    $resolvedSearch = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-
-    Write-Step "=== Режим обработки и сортировки ==="
-    Write-Step ("Файл списка:    {0}" -f $resolvedFile)
-    Write-Step ("Каталог поиска: {0}" -f $resolvedSearch)
-
-    if (-not (Test-Path -LiteralPath $resolvedFile -PathType Leaf)) {
-        Write-Error "Файл списка не найден: $resolvedFile"
-        exit 1
-    }
-    if (-not (Test-Path -LiteralPath $resolvedSearch -PathType Container)) {
-        Write-Error "Директория для поиска не найдена: $resolvedSearch"
-        exit 1
-    }
-
-    Write-Step "Чтение входного файла..."
-    $lines = [System.IO.File]::ReadAllLines($resolvedFile, [System.Text.Encoding]::UTF8)
-    $names = @($lines | Where-Object { $_.Trim() -ne '' })
-
-    if ($names.Count -eq 0) {
-        Write-Warning "Файл пуст: $resolvedFile"
-        exit 0
-    }
-    Write-Step ("Прочитано имён: {0}" -f $names.Count)
-
-    $nameSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($n in $names) { [void]$nameSet.Add($n) }
-
-    Write-Step "Поиск полных путей (рекурсивный обход)..."
-    $map = @{}
-    $scanned = 0
-    $found = 0
-    $need = $nameSet.Count
-
-    $allDirs = Get-ChildItem -LiteralPath $resolvedSearch -Directory -Recurse -Force -ErrorAction SilentlyContinue
-
-    foreach ($dir in $allDirs) {
-        $scanned++
-
-        if ($scanned % 50 -eq 0) {
-            Write-Progress -Activity "Поиск папок" `
-                -Status ("Просканировано: {0} | Найдено: {1} / {2}" -f $scanned, $found, $need) `
-                -CurrentOperation $dir.FullName
-        }
-
-        if ($nameSet.Contains($dir.Name) -and -not $map.ContainsKey($dir.Name)) {
-            $map[$dir.Name] = $dir.FullName
-            $found++
-            Write-Output ("    [OK {0}/{1}] {2}" -f $found, $need, $dir.FullName)
-
-            if ($found -eq $need) {
-                Write-Step "Все уникальные имена найдены — обход завершён досрочно."
-                break
-            }
-        }
-    }
-
-    Write-Progress -Activity "Поиск папок" -Completed
-    Write-Step ("Итог поиска: просканировано {0}, найдено {1} из {2}" -f $scanned, $found, $need)
-
-    $missing = @($names | Where-Object { -not $map.ContainsKey($_) })
-    if ($missing.Count -gt 0) {
-        Write-Step ("Не найдено папок: {0}" -f $missing.Count)
-        foreach ($m in $missing) {
-            Write-Output ("    [НЕ НАЙДЕНО] {0}" -f $m)
+            [pscustomobject]@{ Name = $directory.Name; FullName = $directory.FullName; IsLeaf = $leaf }
         }
     } else {
-        Write-Step "Все имена успешно сопоставлены с путями."
-    }
-
-    Write-Step "Сортировка по абсолютным путям..."
-    $idx = 0
-    $items = foreach ($n in $names) {
-        $fullPath = if ($map.ContainsKey($n)) { $map[$n] } else { $n }
-        [PSCustomObject]@{
-            Name = $n
-            Key = Get-SortKey $fullPath
-            Index = $idx
+        $mtp = $null
+        try {
+            $mtp = Open-MtpFolder $Path
+            Get-MtpFolders -Folder $mtp.Folder -BasePath $Path -Recursive:$Recursive
+        } finally {
+            if ($null -ne $mtp) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($mtp.Shell) }
         }
-        $idx++
     }
+}
 
-    $sorted = @($items |
-        Sort-Object -Property Key, Index |
-        Select-Object -ExpandProperty Name)
+$sourceKind = Get-SourceKind $SourcePath
+$sortKind = Get-SourceKind $SortPath
+$recursive = [bool]($Recurse -or $LeafOnly)
+$sourceEntries = @(Get-DirectoryEntries -Path $SourcePath -Kind $sourceKind -Recursive:$recursive)
+if ($LeafOnly) { $sourceEntries = @($sourceEntries | Where-Object { $_.IsLeaf }) }
+$names = [System.Collections.Generic.List[string]]::new()
+foreach ($entry in $sourceEntries) { $names.Add($entry.Name) }
+if ($names.Count -eq 0 -and $IncludeRootIfLeaf) {
+    $rootName = if ($sourceKind -eq 'FS') { (Get-Item -LiteralPath $SourcePath).Name } else { ($SourcePath.TrimEnd('\', '/') -split '[\\/]')[-1] }
+    if ($rootName) { $names.Add($rootName) }
+}
+if ($names.Count -eq 0) {
+    Write-Warning 'Подходящие папки не найдены. Файл результата не создан.'
+    return
+}
 
-    Write-Step "Сохранение отсортированного файла..."
-    [System.IO.File]::WriteAllLines($resolvedFile, [string[]]$sorted, $utf8Bom)
+$nameSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($name in $names) { [void]$nameSet.Add($name) }
+$paths = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($entry in Get-DirectoryEntries -Path $SortPath -Kind $sortKind -Recursive) {
+    if ($nameSet.Contains($entry.Name) -and -not $paths.ContainsKey($entry.Name)) {
+        $paths.Add($entry.Name, $entry.FullName)
+        if ($paths.Count -eq $nameSet.Count) { break }
+    }
+}
 
-    Write-Output ""
-    Write-Output "=== Итог обработки ==="
-    Write-Output ("Просканировано папок: {0}" -f $scanned)
-    Write-Output ("Сопоставлено имён:    {0} из {1}" -f $found, $need)
-    Write-Output ("Отсортировано строк:  {0}" -f $sorted.Count)
-    Write-Output ("Файл обновлён:        {0}" -f $resolvedFile)
-    exit 0
+$index = 0
+$records = foreach ($name in $names) {
+    $path = if ($paths.ContainsKey($name)) { $paths[$name] } else { $name }
+    [pscustomobject]@{ Name = $name; Key = Get-OrderKey $path; Index = $index }
+    $index++
+}
+$ordered = @($records | Sort-Object -Property Key, Index)
+if ($Unique) {
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $ordered = @($ordered | Where-Object { $seen.Add($_.Name) })
+}
+$result = [string[]]@($ordered | ForEach-Object { $_.Name })
+$destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile)
+if ((Test-Path -LiteralPath $destination) -and -not $Force) {
+    throw "Файл результата уже существует: $destination. Для перезаписи укажите -Force."
+}
+if ($PSCmdlet.ShouldProcess($destination, "Записать $($result.Count) имён папок")) {
+    $directory = Split-Path -Parent $destination
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $directory -Force)
+    }
+    $encoding = [System.Text.UTF8Encoding]::new($true)
+    [System.IO.File]::WriteAllLines($destination, $result, $encoding)
+    Write-Host "Сохранено имён: $($result.Count). Файл: $destination"
+    if ($paths.Count -lt $nameSet.Count) {
+        Write-Warning "Не найдено соответствий в каталоге сортировки: $($nameSet.Count - $paths.Count). Эти имена упорядочены по собственному имени."
+    }
 }

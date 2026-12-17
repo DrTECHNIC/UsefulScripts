@@ -10,7 +10,8 @@
     Участки длиннее трёх неизменённых строк сворачиваются многоточием "...".
     Если параметр -OutputPath не задан, результат выводится в терминал с подсветкой
     (красный — старые строки, зелёный — новые). Если -OutputPath указан, в файл
-    записывается текстовая таблица без цветовых кодов.
+    записывается текстовая таблица без цветовых кодов. Существующий файл результата
+    не перезаписывается без -Force. Сравнение предназначено для UTF-8 текстов.
 
 .PARAMETER Path
     Путь к новой версии файла.
@@ -20,6 +21,9 @@
 
 .PARAMETER OutputPath
     Путь к файлу для сохранения результата в виде таблицы (необязательно).
+
+.PARAMETER Force
+    Разрешает перезапись существующего файла результата.
 
 .PARAMETER ShowHelp
     Выводит справку по использованию скрипта.
@@ -31,7 +35,7 @@
     .\CompareFiles.ps1 -Path "C:\Temp\new.txt" -OldPath "C:\Temp\old.txt" -OutputPath "C:\Temp\diff.txt"
 #>
 
-[CmdletBinding(DefaultParameterSetName = 'Compare')]
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium', DefaultParameterSetName = 'Compare')]
 param(
     [Parameter(ParameterSetName = 'Compare', Mandatory = $true, Position = 0)]
     [Alias('NewFile', 'NewPath')]
@@ -44,6 +48,9 @@ param(
     [Parameter(ParameterSetName = 'Compare', Position = 2)]
     [Alias('OutputFile')]
     [string]$OutputPath,
+
+    [Parameter(ParameterSetName = 'Compare')]
+    [switch]$Force,
 
     [Parameter(ParameterSetName = 'Help', Mandatory = $true)]
     [Alias('h')]
@@ -58,18 +65,21 @@ if ($PSCmdlet.ParameterSetName -eq 'Help') {
 === Сравнение двух файлов ===
 
 Использование:
-  .\$scriptName -Path <новый_файл> -OldPath <старый_файл> [-OutputPath <файл_результата>]
+  .\$scriptName -Path <новый_файл> -OldPath <старый_файл> [-OutputPath <файл_результата>] [-Force] [-WhatIf]
 
 Параметры:
   -Path (-NewFile)          Путь к новой версии файла.
   -OldPath (-OldFile)       Путь к старой версии файла.
   -OutputPath (-OutputFile) Путь к файлу для сохранения результата в виде таблицы.
+  -Force                  Разрешить перезапись файла результата.
+  -WhatIf                 Предварительный просмотр записи файла.
   -ShowHelp (-h)            Показать эту справку.
 
 Правила вывода:
   - В терминале старые строки подсвечиваются красным, новые — зелёным.
   - В файле записывается таблица (номер строки | +/- | текст) без цветовых кодов.
   - Если подряд идёт более 3 неизменённых строк, лишние строки сворачиваются в "...".
+  - Поддерживаются текстовые файлы UTF-8; бинарные файлы не поддерживаются.
 
 Примеры:
   .\$scriptName "C:\Temp\new.txt" "C:\Temp\old.txt"
@@ -78,9 +88,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Help') {
     exit 0
 }
 
-# ---------------------------------------------------------------
-# Проверка входных файлов
-# ---------------------------------------------------------------
+# Входные файлы должны существовать и быть обычными файлами.
 $resolvedNew = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 $resolvedOld = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OldPath)
 
@@ -276,21 +284,9 @@ public static class PSWorkbenchFileDiff
             }
             else
             {
-                // Запасной построчный режим для экстремально разных огромных файлов
-                int pairs = Math.Max(n, m);
-                for (int idx = 0; idx < pairs; idx++)
-                {
-                    if (idx < n && idx < m &&
-                        string.Equals(oldLines[prefix + idx], newLines[prefix + idx], StringComparison.Ordinal))
-                    {
-                        result.Add(MakeItem("=", prefix + idx + 1, newLines[prefix + idx]));
-                    }
-                    else
-                    {
-                        if (idx < n) result.Add(MakeItem("-", prefix + idx + 1, oldLines[prefix + idx]));
-                        if (idx < m) result.Add(MakeItem("+", prefix + idx + 1, newLines[prefix + idx]));
-                    }
-                }
+                throw new InvalidOperationException(
+                    "Слишком много различий для точного сравнения (предел 4000 операций). " +
+                    "Сравните файлы меньшего размера или разделите их на части.");
             }
         }
 
@@ -402,8 +398,10 @@ public static class PSWorkbenchFileDiff
 # ---------------------------------------------------------------
 # Чтение файлов и расчёт различий
 # ---------------------------------------------------------------
-$newLines = [System.IO.File]::ReadAllLines($resolvedNew, [System.Text.Encoding]::UTF8)
-$oldLines = [System.IO.File]::ReadAllLines($resolvedOld, [System.Text.Encoding]::UTF8)
+# Строгий декодер не заменяет повреждённые байты символом U+FFFD.
+$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+$newLines = [System.IO.File]::ReadAllLines($resolvedNew, $utf8Strict)
+$oldLines = [System.IO.File]::ReadAllLines($resolvedOld, $utf8Strict)
 
 $diffItems = [PSWorkbenchFileDiff]::Compare($oldLines, $newLines)
 
@@ -412,9 +410,13 @@ $diffItems = [PSWorkbenchFileDiff]::Compare($oldLines, $newLines)
 # ---------------------------------------------------------------
 if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
     $resolvedOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
-    $outDir = Split-Path -Parent $resolvedOut
-    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
-        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    if ([string]::Equals($resolvedOut, $resolvedNew, [StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($resolvedOut, $resolvedOld, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Файл результата не может совпадать ни с одним из сравниваемых файлов.'
+    }
+
+    if ((Test-Path -LiteralPath $resolvedOut) -and -not $Force) {
+        throw "Файл результата уже существует: $resolvedOut. Для перезаписи укажите -Force."
     }
 
     $tableLines = New-Object 'System.Collections.Generic.List[string]'
@@ -444,8 +446,26 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
         }
     }
 
-    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
-    [System.IO.File]::WriteAllLines($resolvedOut, [string[]]$tableLines, $utf8Bom)
+    if (-not $PSCmdlet.ShouldProcess($resolvedOut, 'Записать результаты сравнения')) {
+        return
+    }
+
+    $outDir = Split-Path -Parent $resolvedOut
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    }
+
+    # CreateNew исключает случайную перезапись при параллельном создании файла.
+    $mode = if ($Force) { [System.IO.FileMode]::Create } else { [System.IO.FileMode]::CreateNew }
+    $stream = New-Object System.IO.FileStream($resolvedOut, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($true))
+        try {
+            foreach ($line in $tableLines) { $writer.WriteLine($line) }
+        }
+        finally { $writer.Dispose() }
+    }
+    finally { $stream.Dispose() }
 
     $removedCount = @($diffItems | Where-Object { $_.Kind -eq '-' }).Count
     $addedCount   = @($diffItems | Where-Object { $_.Kind -eq '+' }).Count
@@ -467,7 +487,9 @@ if ($diffItems.Count -eq 0) {
     exit 0
 }
 
-$useAnsi = [Console]::IsOutputRedirected -or ($PSVersionTable.PSVersion.Major -ge 7) -or (-not [string]::IsNullOrEmpty($env:WT_SESSION))
+# Перенаправленный вывод не должен содержать управляющие ANSI-последовательности.
+$useAnsi = (-not [Console]::IsOutputRedirected) -and
+    (($PSVersionTable.PSVersion.Major -ge 7) -or (-not [string]::IsNullOrEmpty($env:WT_SESSION)))
 $esc     = [char]27
 $red     = "${esc}[38;2;239;83;80m"
 $green   = "${esc}[38;2;52;197;135m"
@@ -484,11 +506,17 @@ foreach ($item in $diffItems) {
         }
     }
     else {
-        switch ($item.Kind) {
-            '-'   { Write-Host $item.Text -ForegroundColor Red }
-            '+'   { Write-Host $item.Text -ForegroundColor Green }
-            '...' { Write-Host '...' -ForegroundColor DarkGray }
-            default { Write-Host $item.Text }
+        if ([Console]::IsOutputRedirected) {
+            $prefix = if ($item.Kind -eq '=') { ' ' } elseif ($item.Kind -eq '...') { ' ' } else { $item.Kind }
+            Write-Output ("{0} {1}" -f $prefix, $item.Text)
+        }
+        else {
+            switch ($item.Kind) {
+                '-'   { Write-Host $item.Text -ForegroundColor Red }
+                '+'   { Write-Host $item.Text -ForegroundColor Green }
+                '...' { Write-Host '...' -ForegroundColor DarkGray }
+                default { Write-Host $item.Text }
+            }
         }
     }
 }

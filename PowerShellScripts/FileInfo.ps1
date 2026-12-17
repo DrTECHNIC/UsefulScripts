@@ -5,13 +5,19 @@
     Выводит свойства указанного файла в структурированном и удобочитаемом виде.
 .DESCRIPTION
     Показывает краткую сводку, базовые свойства .NET (включая сведения о версии исполняемых файлов
-    и данные о ссылках), расширенные метаданные Windows Shell и при необходимости SHA-256 хэш.
+    и данные о ссылках), расширенные метаданные Windows Shell, контрольные суммы и цифровую подпись.
 .PARAMETER Path
     Путь к файлу.
 .PARAMETER Mode
     Глубина вывода: Summary (кратко), Basic (базовые свойства), Extended (расширенные метаданные), All (все свойства).
 .PARAMETER IncludeHash
-    Вычислить контрольную сумму SHA-256.
+    Вычислить контрольную сумму выбранным алгоритмом (по умолчанию SHA-256).
+.PARAMETER HashAlgorithm
+    Алгоритм контрольной суммы. Указание параметра включает вычисление хэша.
+.PARAMETER IncludeSignature
+    Проверить цифровую подпись Authenticode в Windows.
+.PARAMETER AsJson
+    Вывести свойства в формате JSON. Предупреждения передаются отдельным потоком.
 .PARAMETER ShowHelp
     Вывести справку по использованию скрипта.
 .EXAMPLE
@@ -32,6 +38,16 @@ param(
     [Parameter(ParameterSetName = 'Inspect')]
     [switch]$IncludeHash,
 
+    [Parameter(ParameterSetName = 'Inspect')]
+    [ValidateSet('SHA256', 'SHA384', 'SHA512')]
+    [string]$HashAlgorithm = 'SHA256',
+
+    [Parameter(ParameterSetName = 'Inspect')]
+    [switch]$IncludeSignature,
+
+    [Parameter(ParameterSetName = 'Inspect')]
+    [switch]$AsJson,
+
     [Parameter(ParameterSetName = 'Help', Mandatory = $true)]
     [Alias('h')]
     [switch]$ShowHelp
@@ -40,7 +56,7 @@ param(
 if ($ShowHelp) {
     $scriptName = $MyInvocation.MyCommand.Name
     Write-Output @"
-Использование: .\$scriptName -Path <путь_к_файлу> [-Mode <режим>] [-IncludeHash]
+Использование: .\$scriptName -Path <путь_к_файлу> [-Mode <режим>] [-IncludeHash] [-HashAlgorithm <алгоритм>] [-IncludeSignature] [-AsJson]
 
 Параметры:
   -Path (-FilePath)  Путь к файлу.
@@ -49,14 +65,17 @@ if ($ShowHelp) {
                        Basic     базовые свойства файловой системы и сведения о версии
                        Extended  расширенные метаданные Windows Shell
                        All       базовые свойства и расширенные метаданные
-  -IncludeHash       Добавить контрольную сумму SHA-256.
+  -IncludeHash       Добавить контрольную сумму (по умолчанию SHA-256).
+  -HashAlgorithm     SHA256, SHA384 или SHA512; включает вычисление хэша.
+  -IncludeSignature  Проверить цифровую подпись Authenticode.
+  -AsJson            Вывести свойства в формате JSON.
   -ShowHelp (-h)     Показать эту справку.
 
 Примеры:
   .\$scriptName -Path "C:\Temp\photo.png" -Mode Summary
   .\$scriptName -Path "C:\Temp\photo.png" -Mode All -IncludeHash
 "@
-    exit 0
+    return
 }
 
 function Format-FileSize {
@@ -66,7 +85,7 @@ function Format-FileSize {
         return "$Bytes Б"
     }
 
-    $units = @('КБ', 'МБ', 'ГБ', 'ТБ', 'ПБ')
+    $units = @('КиБ', 'МиБ', 'ГиБ', 'ТиБ', 'ПиБ')
     $size = [double]$Bytes
     $index = -1
 
@@ -117,7 +136,7 @@ function Get-SummaryRows {
         'Атрибуты' = [string]$File.Attributes
         'Создан' = $File.CreationTime.ToString('yyyy-MM-dd HH:mm:ss')
         'Изменён' = $File.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
-        'Открыт' = $File.LastAccessTime.ToString('yyyy-MM-dd HH:mm:ss')
+        'Последний доступ' = $File.LastAccessTime.ToString('yyyy-MM-dd HH:mm:ss')
     }
     return $rows
 }
@@ -138,8 +157,8 @@ function Get-BasicRows {
         'Создан (UTC)' = $File.CreationTimeUtc.ToString('yyyy-MM-dd HH:mm:ss')
         'Изменён' = $File.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
         'Изменён (UTC)' = $File.LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ss')
-        'Открыт' = $File.LastAccessTime.ToString('yyyy-MM-dd HH:mm:ss')
-        'Открыт (UTC)' = $File.LastAccessTimeUtc.ToString('yyyy-MM-dd HH:mm:ss')
+        'Последний доступ' = $File.LastAccessTime.ToString('yyyy-MM-dd HH:mm:ss')
+        'Последний доступ (UTC)' = $File.LastAccessTimeUtc.ToString('yyyy-MM-dd HH:mm:ss')
     }
 
     if ($File.PSObject.Properties['LinkType'] -and $File.LinkType) {
@@ -177,7 +196,9 @@ function Get-VersionRows {
             }
         }
     }
-    catch { } # У обычных (не PE) файлов сведений о версии нет
+    catch {
+        Write-Warning "Не удалось получить сведения о версии: $($_.Exception.Message)"
+    }
     return $rows
 }
 
@@ -185,12 +206,17 @@ function Get-ExtendedRows {
     param([System.IO.FileInfo]$File)
 
     $rows = [ordered]@{}
+    if ($env:OS -ne 'Windows_NT') {
+        Write-Warning 'Метаданные Windows Shell доступны только в Windows.'
+        return $rows
+    }
+
     $shell = $null
     $folder = $null
     $shellItem = $null
 
     try {
-        $shell = New-Object -ComObject Shell.Application
+        $shell = New-Object -ComObject Shell.Application -ErrorAction Stop
         $folder = $shell.Namespace($File.DirectoryName)
         if ($null -eq $folder) {
             Write-Warning "Не удалось открыть каталог в Windows Shell: $($File.DirectoryName)"
@@ -203,16 +229,28 @@ function Get-ExtendedRows {
             return $rows
         }
 
+        $failedColumns = 0
+        # Номера столбцов зависят от версии Windows и обработчиков свойств.
         for ($index = 0; $index -le 400; $index++) {
-            $propName = Clear-ShellText ($folder.GetDetailsOf($null, $index))
-            if ([string]::IsNullOrWhiteSpace($propName)) { continue }
+            try {
+                $propName = Clear-ShellText ($folder.GetDetailsOf($null, $index))
+                if ([string]::IsNullOrWhiteSpace($propName)) { continue }
 
-            $propValue = Clear-ShellText ($folder.GetDetailsOf($shellItem, $index))
-            if ([string]::IsNullOrWhiteSpace($propValue)) { continue }
+                $propValue = Clear-ShellText ($folder.GetDetailsOf($shellItem, $index))
+                if ([string]::IsNullOrWhiteSpace($propValue)) { continue }
 
-            if (-not $rows.Contains($propName)) {
+                if ($rows.Contains($propName)) {
+                    if ($rows[$propName] -eq $propValue) { continue }
+                    $propName = "$propName ($index)"
+                }
                 $rows[$propName] = $propValue
             }
+            catch {
+                $failedColumns++
+            }
+        }
+        if ($failedColumns -gt 0) {
+            Write-Warning "Не удалось прочитать столбцы Windows Shell: $failedColumns."
         }
     }
     catch {
@@ -220,11 +258,11 @@ function Get-ExtendedRows {
     }
     finally {
         foreach ($comObj in @($shellItem, $folder, $shell)) {
-            if ($null -ne $comObj) {
+            if ($null -ne $comObj -and [System.Runtime.InteropServices.Marshal]::IsComObject($comObj)) {
                 try {
-                    [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($comObj)
+                    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObj)
                 }
-                catch { } # ignore release errors
+                catch { Write-Verbose "Ошибка освобождения COM-объекта: $($_.Exception.Message)" }
             }
         }
     }
@@ -233,94 +271,107 @@ function Get-ExtendedRows {
 }
 
 function Get-HashRows {
-    param([System.IO.FileInfo]$File)
+    param(
+        [System.IO.FileInfo]$File,
+        [string]$Algorithm
+    )
 
     $rows = [ordered]@{}
     try {
-        $hash = Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256 -ErrorAction Stop
-        $rows['SHA-256'] = $hash.Hash
+        $File.Refresh()
+        $length = $File.Length
+        $modified = $File.LastWriteTimeUtc
+        $hash = Get-FileHash -LiteralPath $File.FullName -Algorithm $Algorithm -ErrorAction Stop
+        $File.Refresh()
+        if ($File.Length -ne $length -or $File.LastWriteTimeUtc -ne $modified) {
+            Write-Warning 'Файл изменился во время вычисления контрольной суммы.'
+            return $rows
+        }
+        $rows[($Algorithm -replace '^SHA', 'SHA-')] = $hash.Hash
     }
     catch {
-        Write-Warning "Не удалось вычислить SHA-256: $($_.Exception.Message)"
+        Write-Warning "Не удалось вычислить ${Algorithm}: $($_.Exception.Message)"
     }
     return $rows
 }
 
-# Проверка пути
-if ([string]::IsNullOrWhiteSpace($Path)) {
-    Write-Error "Не указан путь к файлу."
-    exit 1
-}
+function Get-SignatureRows {
+    param([System.IO.FileInfo]$File)
 
-if (-not (Test-Path -LiteralPath $Path)) {
-    Write-Error "Файл не найден: $Path"
-    exit 1
-}
+    $rows = [ordered]@{}
+    if ($env:OS -ne 'Windows_NT') {
+        Write-Warning 'Проверка Authenticode доступна только в Windows.'
+        return $rows
+    }
 
-if (Test-Path -LiteralPath $Path -PathType Container) {
-    Write-Error "Указанный путь является директорией, а не файлом: $Path"
-    exit 1
+    try {
+        $signature = Get-AuthenticodeSignature -LiteralPath $File.FullName -ErrorAction Stop
+        $rows['Статус'] = [string]$signature.Status
+        $rows['Описание статуса'] = $signature.StatusMessage
+        if ($signature.SignerCertificate) {
+            $certificate = $signature.SignerCertificate
+            $rows['Подписант'] = $certificate.Subject
+            $rows['Издатель сертификата'] = $certificate.Issuer
+            $rows['Отпечаток сертификата'] = $certificate.Thumbprint
+            $rows['Срок действия до (UTC)'] = $certificate.NotAfter.ToUniversalTime().ToString('o')
+        }
+    }
+    catch {
+        Write-Warning "Не удалось проверить цифровую подпись: $($_.Exception.Message)"
+    }
+    return $rows
 }
 
 try {
     $file = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($file -isnot [System.IO.FileInfo]) {
+        throw 'Указанный путь не является путём к файлу файловой системы.'
+    }
+    $file.Refresh()
+    if (-not $file.Exists) {
+        throw 'Файл не существует или недоступен.'
+    }
+    $sections = [ordered]@{}
+
+    if ($Mode -eq 'Summary') {
+        $sections['Краткая сводка'] = Get-SummaryRows -File $file
+    }
+    if ($Mode -in @('Basic', 'All')) {
+        $sections['Базовые свойства'] = Get-BasicRows -File $file
+        $versionRows = Get-VersionRows -File $file
+        if ($versionRows.Count -gt 0) {
+            $sections['Сведения о версии'] = $versionRows
+        }
+    }
+    if ($Mode -in @('Extended', 'All')) {
+        $sections['Расширенные метаданные'] = Get-ExtendedRows -File $file
+    }
+    if ($IncludeHash -or $PSBoundParameters.ContainsKey('HashAlgorithm')) {
+        $sections['Контрольная сумма'] = Get-HashRows -File $file -Algorithm $HashAlgorithm
+    }
+    if ($IncludeSignature) {
+        $sections['Цифровая подпись'] = Get-SignatureRows -File $file
+    }
+
+    if ($AsJson) {
+        ConvertTo-Json -InputObject $sections -Depth 5
+    }
+    else {
+        $first = $true
+        foreach ($title in $sections.Keys) {
+            if (-not $first) { Write-Output '' }
+            if ($sections[$title].Count -gt 0) {
+                Write-PropertySection -Title $title -Rows $sections[$title]
+            }
+            else {
+                Write-Output "=== $title ==="
+                Write-Output 'Данные отсутствуют или недоступны.'
+            }
+            $first = $false
+        }
+    }
 }
 catch {
-    Write-Error "Не удалось получить доступ к файлу '$Path': $($_.Exception.Message)"
+    Write-Error "Не удалось получить свойства файла '$Path': $($_.Exception.Message)"
     exit 1
-}
-
-$printedAny = $false
-
-switch ($Mode) {
-    'Summary' {
-        Write-PropertySection -Title 'Краткая сводка' -Rows (Get-SummaryRows -File $file)
-        $printedAny = $true
-    }
-    'Basic' {
-        Write-PropertySection -Title 'Базовые свойства' -Rows (Get-BasicRows -File $file)
-        $printedAny = $true
-
-        $verRows = Get-VersionRows -File $file
-        if ($verRows.Count -gt 0) {
-            Write-Output ''
-            Write-PropertySection -Title 'Сведения о версии' -Rows $verRows
-        }
-    }
-    'Extended' {
-        $extRows = Get-ExtendedRows -File $file
-        if ($extRows.Count -gt 0) {
-            Write-PropertySection -Title 'Расширенные метаданные' -Rows $extRows
-            $printedAny = $true
-        } else {
-            Write-Output 'Расширенные метаданные для этого файла не обнаружены.'
-            $printedAny = $true
-        }
-    }
-    'All' {
-        Write-PropertySection -Title 'Базовые свойства' -Rows (Get-BasicRows -File $file)
-        $printedAny = $true
-
-        $verRows = Get-VersionRows -File $file
-        if ($verRows.Count -gt 0) {
-            Write-Output ''
-            Write-PropertySection -Title 'Сведения о версии' -Rows $verRows
-        }
-
-        $extRows = Get-ExtendedRows -File $file
-        Write-Output ''
-        if ($extRows.Count -gt 0) {
-            Write-PropertySection -Title 'Расширенные метаданные' -Rows $extRows
-        } else {
-            Write-Output 'Расширенные метаданные для этого файла не обнаружены.'
-        }
-    }
-}
-
-if ($IncludeHash) {
-    $hashRows = Get-HashRows -File $file
-    if ($hashRows.Count -gt 0) {
-        if ($printedAny) { Write-Output '' }
-        Write-PropertySection -Title 'Контрольная сумма' -Rows $hashRows
-    }
 }

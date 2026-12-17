@@ -2,45 +2,50 @@
 # PSWorkbench:Target=Directory
 <#
 .SYNOPSIS
-    Перенумеровывает файлы в директории, имена которых начинаются с числа.
+    Перенумеровывает файлы с числовым префиксом в имени.
 .DESCRIPTION
-    Находит файлы с числовым префиксом, сортирует их по числовому значению и присваивает новые номера.
-    При конфликте имён файл пропускается. С помощью -LogPath можно сохранить журнал, а -Rollback выполнит откат.
+    Выбирает файлы, имена которых начинаются с цифр, и сортирует их по числовому
+    значению префикса. При равных номерах использует порядковое сравнение имён.
+    Присваивает последовательные номера, сохраняя расширения файлов.
+    Переименование выполняется через временные имена с попыткой восстановления
+    при ошибке. JSON-журнал позволяет впоследствии отменить изменения.
+    Подкаталоги и символические ссылки не обрабатываются.
 .PARAMETER Path
-    Путь к директории с файлами.
+    Каталог с файлами. По умолчанию текущий каталог.
 .PARAMETER StartNumber
-    Начальный номер счётчика.
+    Первый номер в новой последовательности.
 .PARAMETER MinDigits
-    Минимальное количество цифр в номере (ширина автоматически расширяется под максимальный номер).
+    Минимальная ширина номера (от 1 до 99). Псевдоним: Digits.
 .PARAMETER LogPath
-    Путь к файлу журнала для записи или отката.
+    Путь к JSON-журналу. Существующий журнал не перезаписывается.
 .PARAMETER Rollback
-    Запускает откат переименований по указанному файлу журнала.
-.PARAMETER WhatIf
-    Предпросмотр планируемых изменений без фактического переименования.
+    Восстанавливает исходные имена по журналу успешной операции.
 .PARAMETER ShowHelp
-    Выводит справку по использованию скрипта.
+    Выводит справку.
 .EXAMPLE
-    .\RenameByName.ps1 -Path ".\Documents" -StartNumber 100 -MinDigits 4 -LogPath "лог.txt"
+    .\RenameByName.ps1 -Path 'C:\Документы' -StartNumber 100 -MinDigits 4 -WhatIf
 .EXAMPLE
-    .\RenameByName.ps1 -Rollback -LogPath "лог.txt"
+    .\RenameByName.ps1 -Path 'C:\Документы' -LogPath 'C:\Logs\names.json'
+.EXAMPLE
+    .\RenameByName.ps1 -Rollback -LogPath 'C:\Logs\names.json'
 #>
-[CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Rename')]
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium', DefaultParameterSetName = 'Rename')]
 param(
     [Parameter(ParameterSetName = 'Rename', Position = 0)]
     [string]$Path = '.',
+
+    [Parameter(ParameterSetName = 'Rename')]
+    [ValidateRange(1, 99)]
+    [Alias('Digits')]
+    [int]$MinDigits = 1,
 
     [Parameter(ParameterSetName = 'Rename')]
     [ValidateRange(1, [int]::MaxValue)]
     [int]$StartNumber = 1,
 
     [Parameter(ParameterSetName = 'Rename')]
-    [Alias('Digits')]
-    [ValidateRange(1, 99)]
-    [int]$MinDigits = 1,
-
-    [Parameter(ParameterSetName = 'Rename')]
     [Parameter(ParameterSetName = 'Rollback', Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
     [string]$LogPath,
 
     [Parameter(ParameterSetName = 'Rollback', Mandatory = $true)]
@@ -51,274 +56,198 @@ param(
     [switch]$ShowHelp
 )
 
-function Invoke-RenameRollback {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ResolvedLogPath,
-        [Parameter(Mandatory = $true)]
-        [System.Management.Automation.PSCmdlet]$Cmdlet,
-        [bool]$IsWhatIf
-    )
+function Test-SamePath {
+    param([string]$First, [string]$Second)
+    return [string]::Equals($First, $Second, [System.StringComparison]::OrdinalIgnoreCase)
+}
 
-    if (-not (Test-Path -LiteralPath $ResolvedLogPath -PathType Leaf)) {
-        Write-Error "Журнал '$ResolvedLogPath' не найден."
-        exit 1
-    }
+function Get-AbsolutePath {
+    param([string]$InputPath)
+    return [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputPath))
+}
 
-    $logLines = @(
-        Get-Content -LiteralPath $ResolvedLogPath -Encoding UTF8 |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    )
-    if ($logLines.Count -eq 0) {
-        Write-Output "Журнал пуст. Откат не требуется."
-        exit 0
-    }
-
-    Write-Output "=== Откат переименований ==="
-    Write-Output "Журнал          : $ResolvedLogPath"
-    Write-Output "Записей         : $($logLines.Count)"
-    Write-Output ""
-
-    $total = $logLines.Count
-    $rolledBack = 0
-    $skipped = 0
-    $errorsRoll = 0
-    $activity = "Откат переименований"
-
-    try {
-        for ($i = $total - 1; $i -ge 0; $i--) {
-            if ($total -gt 20) {
-                $done = $total - $i
-                $percent = [math]::Round(($done / $total) * 100, 2)
-                Write-Progress -Activity $activity -Status "Обработка записи $done из $total" -PercentComplete $percent
-            }
-
-            $line = $logLines[$i]
-            $parts = $line -split "`t"
-            if ($parts.Count -ne 2) {
-                Write-Warning "Неверный формат строки: $line"
-                $errorsRoll++
-                continue
-            }
-
-            $oldPath = $parts[0]
-            $newPath = $parts[1]
-
-            if (-not (Test-Path -LiteralPath $newPath -PathType Leaf)) {
-                Write-Warning "Файл '$newPath' не найден — пропуск."
-                $skipped++
-                continue
-            }
-
-            $oldName = Split-Path -Path $oldPath -Leaf
-            $oldDir = Split-Path -Path $oldPath -Parent
-            $targetPath = Join-Path -Path $oldDir -ChildPath $oldName
-
-            if (Test-Path -LiteralPath $targetPath) {
-                Write-Warning "Конфликт: '$oldName' уже существует. Откат для '$newPath' пропущен."
-                $skipped++
-                continue
-            }
-
-            $currentLeaf = Split-Path -Path $newPath -Leaf
-            if ($IsWhatIf) {
-                Write-Output "WhatIf: $currentLeaf -> $oldName"
-                $rolledBack++
-            }
-            elseif ($Cmdlet.ShouldProcess($newPath, "Откат: вернуть '$oldName'")) {
-                try {
-                    Rename-Item -LiteralPath $newPath -NewName $oldName -ErrorAction Stop
-                    Write-Output "Откат: $currentLeaf -> $oldName"
-                    $rolledBack++
-                }
-                catch {
-                    Write-Error "Ошибка отката '$newPath': $($_.Exception.Message)"
-                    $errorsRoll++
-                }
-            }
+function Save-RenameJournal {
+    param([string]$JournalPath, [object]$Journal, [switch]$Create)
+    $json = ConvertTo-Json -InputObject $Journal -Depth 8
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    if ($Create) {
+        $stream = [System.IO.File]::Open($JournalPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        try {
+            $writer = New-Object System.IO.StreamWriter($stream, $encoding)
+            try { $writer.Write($json); $writer.Flush() }
+            finally { $writer.Dispose() }
         }
-    }
-    finally {
-        if ($total -gt 20) { Write-Progress -Activity $activity -Completed }
-    }
-
-    Write-Output ""
-    Write-Output "=== Итоги отката ==="
-    Write-Output "Всего записей   : $total"
-    if ($IsWhatIf) {
-        Write-Output "Будет откачено  : $rolledBack"
-        Write-Output "Пропущено       : $skipped"
-        if ($errorsRoll -gt 0) { Write-Output "Ошибок формата  : $errorsRoll" }
-        Write-Output "Режим           : WhatIf (изменения не выполнялись)"
+        finally { $stream.Dispose() }
     }
     else {
-        Write-Output "Откачено        : $rolledBack"
-        Write-Output "Пропущено       : $skipped"
-        if ($errorsRoll -gt 0) { Write-Output "Ошибок          : $errorsRoll" }
+        $tempPath = "$JournalPath.$([guid]::NewGuid().ToString('N')).tmp"
+        try {
+            [System.IO.File]::WriteAllText($tempPath, $json, $encoding)
+            # Замена через Move-Item не атомарна на всех файловых системах.
+            [System.IO.File]::Copy($tempPath, $JournalPath, $true)
+        }
+        finally { if ([System.IO.File]::Exists($tempPath)) { [System.IO.File]::Delete($tempPath) } }
+    }
+}
+
+function Invoke-RenameBatch {
+    param([string]$Directory, [object[]]$Entries)
+
+    $staged = New-Object System.Collections.ArrayList
+    $completed = New-Object System.Collections.ArrayList
+    try {
+        foreach ($entry in $Entries) {
+            $temporaryName = '.pswb-' + [guid]::NewGuid().ToString('N') + '.tmp'
+            while (Test-Path -LiteralPath (Join-Path $Directory $temporaryName)) {
+                $temporaryName = '.pswb-' + [guid]::NewGuid().ToString('N') + '.tmp'
+            }
+            Rename-Item -LiteralPath (Join-Path $Directory $entry.From) -NewName $temporaryName -ErrorAction Stop
+            $entry.Temp = $temporaryName
+            [void]$staged.Add($entry)
+        }
+        foreach ($entry in $Entries) {
+            Rename-Item -LiteralPath (Join-Path $Directory $entry.Temp) -NewName $entry.To -ErrorAction Stop
+            [void]$completed.Add($entry)
+        }
+    }
+    catch {
+        $originalError = $_
+        $recoveryErrors = New-Object System.Collections.ArrayList
+        # Освобождаем исходные имена, прежде чем восстанавливать их.
+        foreach ($entry in $completed) {
+            try {
+                $recoveryName = '.pswb-' + [guid]::NewGuid().ToString('N') + '.tmp'
+                Rename-Item -LiteralPath (Join-Path $Directory $entry.To) -NewName $recoveryName -ErrorAction Stop
+                $entry.Temp = $recoveryName
+            }
+            catch { [void]$recoveryErrors.Add($_.Exception.Message) }
+        }
+        foreach ($entry in $staged) {
+            if (-not (Test-Path -LiteralPath (Join-Path $Directory $entry.Temp) -PathType Leaf)) { continue }
+            try { Rename-Item -LiteralPath (Join-Path $Directory $entry.Temp) -NewName $entry.From -ErrorAction Stop }
+            catch { [void]$recoveryErrors.Add($_.Exception.Message) }
+        }
+        if ($recoveryErrors.Count -gt 0) {
+            throw "Ошибка операции: $($originalError.Exception.Message). Восстановление неполное: $($recoveryErrors -join '; ')"
+        }
+        throw "Ошибка операции, исходные имена восстановлены: $($originalError.Exception.Message)"
     }
 }
 
 if ($ShowHelp) {
-    $scriptName = $MyInvocation.MyCommand.Name
-    Write-Output @"
-Перенумерация файлов с числами в начале имени.
-Поддерживает ведение журнала и откат.
-
-Параметры:
-  -Path            Директория с файлами.
-  -StartNumber     Начальный номер счётчика.
-  -MinDigits       Минимальное количество цифр в номере (1..99).
-  -LogPath         Путь к файлу журнала.
-  -Rollback        Откат по журналу (требует -LogPath).
-  -WhatIf          Предпросмотр без изменений.
-  -ShowHelp (-h)   Показать эту справку.
-
-Примеры:
-  .\$scriptName -Path ".\Documents" -StartNumber 100 -MinDigits 4 -LogPath "лог.txt"
-  .\$scriptName -Rollback -LogPath "лог.txt"
-"@
-    exit 0
-}
-
-$resolvedLogPath = ''
-if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
-    if ([System.IO.Path]::IsPathRooted($LogPath)) {
-        $resolvedLogPath = [System.IO.Path]::GetFullPath($LogPath)
-    }
-    else {
-        $resolvedLogPath = [System.IO.Path]::GetFullPath((Join-Path -Path (Get-Location).ProviderPath -ChildPath $LogPath))
-    }
-}
-
-if ($PSCmdlet.ParameterSetName -eq 'Rollback') {
-    Invoke-RenameRollback -ResolvedLogPath $resolvedLogPath -Cmdlet $PSCmdlet -IsWhatIf ([bool]$WhatIfPreference)
-    exit 0
-}
-
-if ([string]::IsNullOrWhiteSpace($Path)) {
-    $Path = '.'
-}
-
-if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
-    Write-Error "Директория '$Path' не существует или не является папкой."
-    exit 1
-}
-
-$resolvedDir = (Resolve-Path -LiteralPath $Path).ProviderPath
-$numberedFiles = @(
-    Get-ChildItem -LiteralPath $resolvedDir -File |
-    Where-Object {
-        $_.BaseName -match '^(\d+)' -and
-        (-not $resolvedLogPath -or -not $_.FullName.Equals($resolvedLogPath, [System.StringComparison]::OrdinalIgnoreCase))
-    } |
-    ForEach-Object {
-        $num = [System.Numerics.BigInteger]::Parse($Matches[1])
-        [PSCustomObject]@{
-            File = $_
-            Number = $num
-            Name = $_.Name
-        }
-    } |
-    Sort-Object -Property Number, Name
-)
-
-if ($numberedFiles.Count -eq 0) {
-    Write-Output "В директории '$resolvedDir' не найдено файлов с числом в начале имени."
-    exit 0
-}
-
-$maxNewNumber = [long]$StartNumber + $numberedFiles.Count - 1
-$requiredDigits = [Math]::Max($MinDigits, $maxNewNumber.ToString().Length)
-
-Write-Output "=== Перенумерация по номерам ==="
-Write-Output "Директория      : $resolvedDir"
-Write-Output "Найдено файлов  : $($numberedFiles.Count)"
-Write-Output "Диапазон номеров: $StartNumber .. $maxNewNumber"
-Write-Output "Разрядность     : $requiredDigits"
-Write-Output ""
-
-$current = [long]$StartNumber
-$renamed = 0
-$skipped = 0
-$conflicts = 0
-$errors = 0
-$activity = "Перенумерация"
-
-$logWriter = $null
-if ($resolvedLogPath -and -not $WhatIfPreference) {
-    $logDir = Split-Path -Path $resolvedLogPath -Parent
-    if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
-        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-    }
-    $logWriter = [System.IO.StreamWriter]::new($resolvedLogPath, $false, [System.Text.UTF8Encoding]::new($true))
+    Get-Help -Name $MyInvocation.MyCommand.Path -Full
+    return
 }
 
 try {
-    foreach ($item in $numberedFiles) {
-        $file = $item.File
-        if ($numberedFiles.Count -gt 20) {
-            $processed = $current - $StartNumber
-            $percent = [math]::Round(($processed / $numberedFiles.Count) * 100, 2)
-            Write-Progress -Activity $activity -Status "Обработка: $($file.Name)" -PercentComplete $percent
+    if ($Rollback) {
+        $journalPath = Get-AbsolutePath $LogPath
+        if (-not (Test-Path -LiteralPath $journalPath -PathType Leaf)) { throw "Журнал не найден: $journalPath" }
+        $journal = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        if ($journal.Format -ne 'PSWorkbench.RenameByName/1' -or -not $journal.Directory -or $null -eq $journal.Entries) {
+            throw 'Неподдерживаемый или повреждённый формат журнала.'
         }
-
-        $newName = "{0:D$requiredDigits}{1}" -f $current, $file.Extension
-        $newPath = Join-Path -Path $resolvedDir -ChildPath $newName
-
-        if ($file.Name.Equals($newName, [System.StringComparison]::OrdinalIgnoreCase)) {
-            Write-Verbose "Пропущен '$($file.Name)' — уже правильное имя."
-            $skipped++
-            $current++
-            continue
+        if ($journal.Status -ne 'Completed') { throw "Откат недоступен: состояние журнала '$($journal.Status)'." }
+        $directory = [string]$journal.Directory
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) { throw "Каталог не найден: $directory" }
+        $entries = @($journal.Entries | ForEach-Object {
+            [pscustomobject]@{ From = [string]$_.To; To = [string]$_.From; Temp = $null }
+        })
+        $expected = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $entries) {
+            if ([System.IO.Path]::GetFileName($entry.From) -cne $entry.From -or
+                [System.IO.Path]::GetFileName($entry.To) -cne $entry.To -or
+                -not $expected.Add($entry.From)) { throw 'Журнал содержит некорректные или повторяющиеся имена.' }
         }
-
-        if (Test-Path -LiteralPath $newPath) {
-            Write-Warning "Конфликт: '$newName' уже существует. Пропускаем '$($file.Name)'."
-            $conflicts++
-            $current++
-            continue
-        }
-
-        if ($WhatIfPreference) {
-            Write-Output "WhatIf: $($file.Name) -> $newName"
-            $renamed++
-        }
-        elseif ($PSCmdlet.ShouldProcess($file.FullName, "Переименовать в '$newName'")) {
-            try {
-                Rename-Item -LiteralPath $file.FullName -NewName $newName -ErrorAction Stop
-                Write-Output "Переименован: $($file.Name) -> $newName"
-                $renamed++
-                if ($logWriter) {
-                    $logWriter.WriteLine("$($file.FullName)`t$newPath")
-                }
-            }
-            catch {
-                Write-Error "Ошибка при переименовании '$($file.Name)': $($_.Exception.Message)"
-                $errors++
-            }
-        }
-
-        $current++
     }
-}
-finally {
-    if ($logWriter) { $logWriter.Dispose() }
-    if ($numberedFiles.Count -gt 20) { Write-Progress -Activity $activity -Completed }
-}
+    else {
+        if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw "Каталог не найден: $Path" }
+        $directory = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+        $journalPath = if ($PSBoundParameters.ContainsKey('LogPath')) { Get-AbsolutePath $LogPath } else { $null }
+        if ($journalPath -and (Test-Path -LiteralPath $journalPath)) { throw "Журнал уже существует: $journalPath" }
+        $files = @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction Stop | Where-Object {
+            (-not $journalPath -or -not (Test-SamePath $_.FullName $journalPath)) -and
+            -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+            $_.BaseName -cmatch '^[0-9]+'
+        } | ForEach-Object {
+            $prefix = [regex]::Match($_.BaseName, '^[0-9]+').Value
+            [pscustomobject]@{
+                File = $_
+                Number = [System.Numerics.BigInteger]::Parse($prefix, [System.Globalization.CultureInfo]::InvariantCulture)
+            }
+        })
+        [array]::Sort($files, [System.Collections.Generic.Comparer[object]]::Create([System.Comparison[object]] {
+            param($a, $b)
+            $comparison = $a.Number.CompareTo($b.Number)
+            if ($comparison -ne 0) { return $comparison }
+            $comparison = [string]::Compare($a.File.Name, $b.File.Name, [System.StringComparison]::OrdinalIgnoreCase)
+            if ($comparison -eq 0) { return [string]::CompareOrdinal($a.File.Name, $b.File.Name) }
+            return $comparison
+        }))
+        if ($files.Count -eq 0) { Write-Output 'Файлы с числовым префиксом не найдены.'; return }
+        $entries = @()
+        $width = [Math]::Max($MinDigits, ([long]$StartNumber + $files.Count - 1).ToString().Length)
+        for ($i = 0; $i -lt $files.Count; $i++) {
+            $target = ('{0:D' + $width + '}' ) -f ([long]$StartNumber + $i)
+            $target += $files[$i].File.Extension
+            if ($files[$i].File.Name -cne $target) {
+                $entries += [pscustomobject]@{ From = $files[$i].File.Name; To = $target; Temp = $null }
+            }
+        }
+    }
 
-Write-Output ""
-Write-Output "=== Итоги обработки ==="
-Write-Output "Всего файлов    : $($numberedFiles.Count)"
-if ($WhatIfPreference) {
-    Write-Output "Будет изменено  : $renamed"
-    Write-Output "Пропущено       : $skipped"
-    if ($conflicts -gt 0) { Write-Output "Конфликтов      : $conflicts" }
-    Write-Output "Режим           : WhatIf (изменения не выполнялись)"
+    if ($entries.Count -eq 0) { Write-Output 'Изменения не требуются.'; return }
+
+    $sourceNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $targetNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $entries) {
+        if (-not $sourceNames.Add($entry.From) -or -not $targetNames.Add($entry.To)) {
+            throw 'Обнаружены повторяющиеся исходные или целевые имена.'
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $directory $entry.From) -PathType Leaf)) {
+            throw "Исходный файл отсутствует: $($entry.From)"
+        }
+    }
+    foreach ($entry in $entries) {
+        if (-not $sourceNames.Contains($entry.To) -and (Test-Path -LiteralPath (Join-Path $directory $entry.To))) {
+            throw "Целевое имя занято: $($entry.To)"
+        }
+    }
+
+    Write-Output "Каталог: $directory"
+    Write-Output "Планируемых переименований: $($entries.Count)"
+    foreach ($entry in $entries) { Write-Output "$($entry.From) -> $($entry.To)" }
+
+    if ($WhatIfPreference) {
+        Write-Output 'Режим WhatIf: файлы и журнал не изменены.'
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess($directory, "Выполнить пакет из $($entries.Count) переименований")) { return }
+
+    if (-not $Rollback -and $journalPath) {
+        $logDirectory = Split-Path -Parent $journalPath
+        if (-not (Test-Path -LiteralPath $logDirectory -PathType Container)) {
+            throw "Каталог журнала не существует: $logDirectory"
+        }
+        $journal = [pscustomobject]@{
+            Format = 'PSWorkbench.RenameByName/1'
+            Directory = $directory
+            Status = 'Pending'
+            CreatedAt = [datetime]::UtcNow.ToString('o')
+            Entries = @($entries | ForEach-Object { @{ From = $_.From; To = $_.To } })
+        }
+        Save-RenameJournal -JournalPath $journalPath -Journal $journal -Create
+    }
+
+    Invoke-RenameBatch -Directory $directory -Entries $entries
+    if ($journalPath) {
+        $journal.Status = if ($Rollback) { 'RolledBack' } else { 'Completed' }
+        Save-RenameJournal -JournalPath $journalPath -Journal $journal
+    }
+    Write-Output "Успешно переименовано: $($entries.Count)"
+    if ($journalPath) { Write-Output "Журнал: $journalPath" }
 }
-else {
-    Write-Output "Переименовано   : $renamed"
-    Write-Output "Пропущено       : $skipped"
-    if ($conflicts -gt 0) { Write-Output "Конфликтов      : $conflicts" }
-    if ($errors -gt 0) { Write-Output "Ошибок          : $errors" }
-    if ($resolvedLogPath) { Write-Output "Журнал записан  : $resolvedLogPath" }
+catch {
+    Write-Error -Message $_.Exception.Message -ErrorAction Continue
+    $global:LASTEXITCODE = 1
 }
