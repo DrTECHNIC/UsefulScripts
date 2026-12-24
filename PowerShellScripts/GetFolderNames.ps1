@@ -1,204 +1,396 @@
-﻿# PSWorkbench:Title=Список имён папок
-# PSWorkbench:Target=Folder
+﻿# PSWorkbench:Title=Сбор имён папок
+# PSWorkbench:Target=Directory
 <#
 .SYNOPSIS
-    Собирает имена папок и упорядочивает их по путям в другом каталоге.
+    Собирает имена папок и сохраняет их в текстовый файл.
 .DESCRIPTION
-    Поддерживает файловую систему и папки MTP-устройств, доступных через
-    «Этот компьютер» в Проводнике Windows. Сопоставление имён выполняется
-    без учёта регистра. При совпадении имён в SortPath выбирается первый
-    найденный путь; порядок обхода может зависеть от источника.
-    Не найденные в SortPath имена сортируются по собственному имени.
+    По умолчанию собирает имена только непосредственных подпапок.
+    В режиме LeafOnly обходит вложенные папки и выбирает те, у которых
+    нет подпапок. Файлы не учитываются.
+    Поддерживает файловую систему и MTP-устройства через Windows Shell.
+    Ссылки и точки повторной обработки пропускаются.
+    Сортировка не выполняется. Каждое имя записывается отдельной строкой
+    в кодировке UTF-8 с BOM. Пустой список сохраняется тоже.
 .PARAMETER SourcePath
-    Каталог, из которого собираются имена папок.
-.PARAMETER SortPath
-    Каталог, в котором рекурсивно ищутся соответствующие имена.
+    Папка на компьютере или путь к MTP-устройству из Проводника.
 .PARAMETER OutputFile
-    Файл для списка имён в кодировке UTF-8 с BOM.
-.PARAMETER Recurse
-    Собирать имена из всех вложенных папок.
+    Путь к текстовому файлу результата.
 .PARAMETER LeafOnly
-    Собирать только конечные папки. Подразумевает -Recurse.
-.PARAMETER Unique
-    Оставлять по одному вхождению каждого имени после сортировки.
+    Собирать только имена конечных папок на любой глубине.
 .PARAMETER IncludeRootIfLeaf
-    Включить имя SourcePath, если в источнике нет вложенных папок.
+    Добавить имя исходной папки, если у неё нет подпапок.
+.PARAMETER Unique
+    Удалить повторяющиеся имена без учёта регистра, оставив первое вхождение.
 .PARAMETER Force
     Разрешить перезапись существующего файла результата.
+.PARAMETER ShowHelp
+    Вывести справку.
 .EXAMPLE
-    .\GetFolderNames.ps1 -SourcePath 'Этот компьютер\Телефон\Внутренняя память\Music' -SortPath 'D:\Backup\Music' -OutputFile '.\sorted.txt' -LeafOnly -Unique
+    .\GetFolderNames.ps1 -SourcePath 'C:\Music' -OutputFile '.\names.txt'
+.EXAMPLE
+    .\GetFolderNames.ps1 -SourcePath 'Этот компьютер\realme 13 Pro 5G\Внутренняя память\Music' -OutputFile '.\names.txt' -LeafOnly
 #>
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(DefaultParameterSetName = 'Collect', SupportsShouldProcess = $true)]
 param(
-    [Parameter(Mandatory, Position = 0)][ValidateNotNullOrEmpty()][string]$SourcePath,
-    [Parameter(Mandatory, Position = 1)][ValidateNotNullOrEmpty()][string]$SortPath,
-    [Parameter(Mandatory, Position = 2)][ValidateNotNullOrEmpty()][string]$OutputFile,
-    [switch]$Recurse,
+    [Parameter(ParameterSetName = 'Collect', Mandatory = $true, Position = 0)]
+    [ValidateNotNullOrEmpty()]
+    [string]$SourcePath,
+
+    [Parameter(ParameterSetName = 'Collect', Mandatory = $true, Position = 1)]
+    [ValidateNotNullOrEmpty()]
+    [string]$OutputFile,
+
+    [Parameter(ParameterSetName = 'Collect')]
     [switch]$LeafOnly,
-    [switch]$Unique,
+
+    [Parameter(ParameterSetName = 'Collect')]
     [switch]$IncludeRootIfLeaf,
-    [switch]$Force
+
+    [Parameter(ParameterSetName = 'Collect')]
+    [switch]$Unique,
+
+    [Parameter(ParameterSetName = 'Collect')]
+    [switch]$Force,
+
+    [Parameter(ParameterSetName = 'Help', Mandatory = $true)]
+    [Alias('h')]
+    [switch]$ShowHelp
 )
 
 $ErrorActionPreference = 'Stop'
 
-function Get-SourceKind {
-    param([string]$Path)
-    if (Test-Path -LiteralPath $Path -PathType Container) { return 'FS' }
-    if ([System.IO.Path]::IsPathRooted($Path) -or $Path.StartsWith('.')) {
-        throw "Каталог файловой системы не найден: $Path"
-    }
-    $normalized = $Path.Trim().Replace('/', '\')
-    if ($normalized -match '^(Этот компьютер|This PC)\\') { return 'MTP' }
-    throw "Путь не найден. Для MTP укажите путь вида 'Этот компьютер\Устройство\Папка': $Path"
+if ($ShowHelp) {
+    Get-Help -Name $PSCommandPath -Detailed
+    return
 }
 
-function Get-OrderKey {
-    param([string]$Value)
-    $builder = [System.Text.StringBuilder]::new()
-    foreach ($character in $Value.ToCharArray()) {
-        $code = [int][char]::ToUpperInvariant($character)
-        if ($code -ge 0x0410 -and $code -le 0x042F) {
-            $group = 3; $weight = ($code - 0x0410) * 2
-            if ($code -gt 0x0415) { $weight++ }
-        } elseif ($code -eq 0x0401) {
-            $group = 3; $weight = 11
-        } elseif ($code -ge 65 -and $code -le 90) {
-            $group = 2; $weight = $code - 65
-        } elseif ($code -ge 48 -and $code -le 57) {
-            $group = 1; $weight = $code - 48
-        } else {
-            $group = 0; $weight = $code
-        }
-        [void]$builder.AppendFormat([System.Globalization.CultureInfo]::InvariantCulture, '{0}{1:D6}', $group, $weight)
+function Get-PathKind {
+    param([string]$Path)
+
+    $normalized = $Path.Replace('/', '\')
+    if ($normalized -match '^(Этот компьютер|This PC)(\\|$)') {
+        return 'MTP'
     }
-    return $builder.ToString()
+    if ($env:OS -ne 'Windows_NT' -or
+        [IO.Path]::IsPathRooted($Path) -or
+        $normalized -match '^([A-Za-z]:|\.{1,2}(\\|$))' -or
+        (Test-Path -LiteralPath $Path)) {
+        return 'FS'
+    }
+
+    return 'MTP'
+}
+
+function Get-LocalFolder {
+    param([string]$Path)
+
+    $folder = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($folder -isnot [IO.DirectoryInfo]) {
+        throw "Указанный путь не является папкой файловой системы: $Path"
+    }
+    if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Обход ссылок и точек повторной обработки не поддерживается: $Path"
+    }
+    return $folder
+}
+
+function Close-ShellObject {
+    param($Object)
+
+    if ($null -ne $Object -and [Runtime.InteropServices.Marshal]::IsComObject($Object)) {
+        try {
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($Object)
+        }
+        catch {
+            Write-Verbose "Не удалось освободить объект Windows Shell: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Get-MtpChildFolder {
+    param($Folder, [string]$Name)
+
+    $items = $null
+    try {
+        $items = $Folder.Items()
+        if ($null -eq $items) {
+            throw "Не удалось прочитать содержимое папки при поиске '$Name'."
+        }
+        $count = $items.Count
+        for ($i = 0; $i -lt $count; $i++) {
+            $item = $null
+            try {
+                $item = $items.Item($i)
+                if ($null -eq $item) {
+                    throw "Не удалось прочитать объект Windows Shell при поиске '$Name'."
+                }
+                if ($item.IsFolder -and [string]::Equals([string]$item.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) {
+                    $child = $item.GetFolder
+                    if ($null -eq $child) {
+                        throw "Не удалось открыть папку '$Name'."
+                    }
+                    return ,$child
+                }
+            }
+            finally {
+                Close-ShellObject $item
+            }
+        }
+        throw "Устройство или папка не найдены: $Name"
+    }
+    finally {
+        Close-ShellObject $items
+    }
 }
 
 function Open-MtpFolder {
     param([string]$Path)
-    if (-not $IsWindows -and $PSVersionTable.PSVersion.Major -ge 6) {
-        throw 'MTP через Windows Shell поддерживается только в Windows.'
+
+    if ($env:OS -ne 'Windows_NT') {
+        throw 'Доступ к MTP через Windows Shell поддерживается только в Windows.'
     }
-    $segments = @($Path.Trim().Replace('/', '\').Split('\') | Where-Object { $_ })
-    if ($segments.Count -gt 0 -and $segments[0] -in @('Этот компьютер', 'This PC')) {
-        $segments = @($segments | Select-Object -Skip 1)
+
+    $parts = @($Path.Trim().Replace('/', '\').Split('\') | Where-Object { $_ -ne '' })
+    if ($parts.Count -gt 0 -and $parts[0] -in @('Этот компьютер', 'This PC')) {
+        $parts = @($parts | Select-Object -Skip 1)
     }
-    if ($segments.Count -eq 0) { throw "Не указано имя MTP-устройства: $Path" }
+    if ($parts.Count -eq 0) {
+        throw "Не указано имя MTP-устройства: $Path"
+    }
+
     $shell = $null
+    $folder = $null
     try {
-        $shell = New-Object -ComObject Shell.Application
-        $computer = $shell.NameSpace(17)
-        if ($null -eq $computer) { throw 'Не удалось открыть «Этот компьютер» через Windows Shell.' }
-        $device = @($computer.Items() | Where-Object { $_.IsFolder -and $_.Name -eq $segments[0] } | Select-Object -First 1)
-        if ($device.Count -eq 0) { throw "MTP-устройство не найдено: $($segments[0])" }
-        $folder = $device[0].GetFolder
-        foreach ($segment in @($segments | Select-Object -Skip 1)) {
-            $child = @($folder.Items() | Where-Object { $_.IsFolder -and $_.Name -eq $segment } | Select-Object -First 1)
-            if ($child.Count -eq 0) { throw "Папка MTP не найдена: $segment ($Path)" }
-            $folder = $child[0].GetFolder
+        $shell = New-Object -ComObject Shell.Application -ErrorAction Stop
+        $folder = $shell.Namespace(17)
+        if ($null -eq $folder) {
+            throw 'Не удалось открыть «Этот компьютер» через Windows Shell.'
         }
-        return @{ Shell = $shell; Folder = $folder; RootName = $segments[-1] }
-    } catch {
-        if ($null -ne $shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
-        throw
+        foreach ($part in $parts) {
+            $nextFolder = Get-MtpChildFolder -Folder $folder -Name $part
+            Close-ShellObject $folder
+            $folder = $nextFolder
+        }
+        return @{
+            Shell = $shell
+            Folder = $folder
+            RootName = $parts[-1]
+            FullPath = $Path.Trim().Replace('/', '\').TrimEnd([char]92)
+        }
+    }
+    catch {
+        Close-ShellObject $folder
+        Close-ShellObject $shell
+        throw "Не удалось открыть MTP-путь '$Path': $($_.Exception.Message)"
     }
 }
 
-function Get-MtpFolders {
-    param($Folder, [string]$BasePath, [switch]$Recursive)
-    $pending = [System.Collections.Generic.Stack[object]]::new()
-    $pending.Push(@{ Folder = $Folder; Path = $BasePath })
-    while ($pending.Count -gt 0) {
-        $entry = $pending.Pop()
-        $children = @($entry.Folder.Items() | Where-Object { $_.IsFolder })
+function Get-OutputFilePath {
+    param([string]$Path, [switch]$Force)
+
+    $provider = $null
+    $drive = $null
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') {
+        throw 'Файл результата необходимо сохранить в файловой системе.'
+    }
+    if (Test-Path -LiteralPath $resolved -PathType Container) {
+        throw "Вместо файла результата указана папка: $resolved"
+    }
+    if ((Test-Path -LiteralPath $resolved) -and -not $Force) {
+        throw "Файл уже существует: $resolved. Для перезаписи укажите -Force."
+    }
+    return $resolved
+}
+
+function Write-FolderNameList {
+    param(
+        [string]$Destination,
+        [AllowEmptyCollection()][string[]]$Names,
+        [switch]$Force
+    )
+
+    $parent = [IO.Path]::GetDirectoryName($Destination)
+    [void][IO.Directory]::CreateDirectory($parent)
+    $temporary = [IO.Path]::Combine($parent, [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllLines($temporary, $Names, [Text.UTF8Encoding]::new($true))
+        # Готовый список заменяет старый только после успешной записи.
+        if ($Force -and [IO.File]::Exists($Destination)) {
+            [IO.File]::Replace($temporary, $Destination, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($temporary, $Destination)
+        }
+    }
+    finally {
+        if ([IO.File]::Exists($temporary)) {
+            [IO.File]::Delete($temporary)
+        }
+    }
+}
+
+function Get-LocalFolderNames {
+    param(
+        [IO.DirectoryInfo]$Root,
+        [System.Collections.Generic.List[string]]$Names,
+        [bool]$LeafOnly,
+        [bool]$IncludeRootIfLeaf
+    )
+
+    if (-not $LeafOnly) {
+        $children = @(Get-ChildItem -LiteralPath $Root.FullName -Directory -Force)
         foreach ($child in $children) {
-            $childPath = $entry.Path.TrimEnd('\') + '\' + $child.Name
-            $childFolder = $child.GetFolder
-            $hasChildren = $false
-            if ($Recursive) {
-                $hasChildren = @($childFolder.Items() | Where-Object { $_.IsFolder } | Select-Object -First 1).Count -gt 0
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Write-Warning "Пропущена ссылка или точка повторной обработки: $($child.FullName)"
+                continue
             }
-            [pscustomobject]@{ Name = $child.Name; FullName = $childPath; IsLeaf = -not $hasChildren }
-            if ($Recursive) { $pending.Push(@{ Folder = $childFolder; Path = $childPath }) }
+            $Names.Add($child.Name)
         }
+        if ($children.Count -eq 0 -and $IncludeRootIfLeaf) {
+            $Names.Add($Root.Name)
+        }
+        return
     }
-}
 
-function Get-DirectoryEntries {
-    param([string]$Path, [string]$Kind, [switch]$Recursive)
-    if ($Kind -eq 'FS') {
-        $options = @{ LiteralPath = $Path; Directory = $true; Force = $true; ErrorAction = 'Stop' }
-        if ($Recursive) { $options.Recurse = $true }
-        foreach ($directory in Get-ChildItem @options) {
-            $leaf = $true
-            if ($Recursive) {
-                $leaf = $null -eq (Get-ChildItem -LiteralPath $directory.FullName -Directory -Force -ErrorAction Stop | Select-Object -First 1)
+    $pending = [System.Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push($Root)
+    $visited = 0
+    while ($pending.Count -gt 0) {
+        $folder = $pending.Pop()
+        $children = @(Get-ChildItem -LiteralPath $folder.FullName -Directory -Force)
+        $visited++
+        if ($visited % 50 -eq 0) {
+            Write-Progress -Activity 'Сбор имён папок' -Status "Просмотрено: $visited. Собрано: $($Names.Count)." -CurrentOperation $folder.FullName
+        }
+        if ($children.Count -eq 0 -and ($folder.FullName -ne $Root.FullName -or $IncludeRootIfLeaf)) {
+            $Names.Add($folder.Name)
+        }
+        for ($i = $children.Count - 1; $i -ge 0; $i--) {
+            $child = $children[$i]
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Write-Warning "Пропущена ссылка или точка повторной обработки: $($child.FullName)"
+                continue
             }
-            [pscustomobject]@{ Name = $directory.Name; FullName = $directory.FullName; IsLeaf = $leaf }
-        }
-    } else {
-        $mtp = $null
-        try {
-            $mtp = Open-MtpFolder $Path
-            Get-MtpFolders -Folder $mtp.Folder -BasePath $Path -Recursive:$Recursive
-        } finally {
-            if ($null -ne $mtp) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($mtp.Shell) }
+            $pending.Push($child)
         }
     }
 }
 
-$sourceKind = Get-SourceKind $SourcePath
-$sortKind = Get-SourceKind $SortPath
-$recursive = [bool]($Recurse -or $LeafOnly)
-$sourceEntries = @(Get-DirectoryEntries -Path $SourcePath -Kind $sourceKind -Recursive:$recursive)
-if ($LeafOnly) { $sourceEntries = @($sourceEntries | Where-Object { $_.IsLeaf }) }
-$names = [System.Collections.Generic.List[string]]::new()
-foreach ($entry in $sourceEntries) { $names.Add($entry.Name) }
-if ($names.Count -eq 0 -and $IncludeRootIfLeaf) {
-    $rootName = if ($sourceKind -eq 'FS') { (Get-Item -LiteralPath $SourcePath).Name } else { ($SourcePath.TrimEnd('\', '/') -split '[\\/]')[-1] }
-    if ($rootName) { $names.Add($rootName) }
-}
-if ($names.Count -eq 0) {
-    Write-Warning 'Подходящие папки не найдены. Файл результата не создан.'
-    return
+function Get-MtpFolderNames {
+    param(
+        $Folder,
+        [string]$Name,
+        [string]$FullPath,
+        [System.Collections.Generic.List[string]]$Names,
+        [bool]$LeafOnly,
+        [bool]$IncludeCurrentIfLeaf,
+        [hashtable]$Statistics
+    )
+
+    $Statistics.Visited++
+    if ($Statistics.Visited % 50 -eq 0) {
+        Write-Progress -Activity 'Сбор имён папок' -Status "Просмотрено: $($Statistics.Visited). Собрано: $($Names.Count)." -CurrentOperation $FullPath
+    }
+
+    $items = $null
+    $hasChildren = $false
+    try {
+        $items = $Folder.Items()
+        if ($null -eq $items) {
+            throw "Не удалось прочитать MTP-папку: $FullPath"
+        }
+        $count = $items.Count
+        for ($i = 0; $i -lt $count; $i++) {
+            $item = $null
+            $childFolder = $null
+            try {
+                $item = $items.Item($i)
+                if ($null -eq $item) {
+                    throw "Не удалось прочитать объект в MTP-папке: $FullPath"
+                }
+                if (-not $item.IsFolder) { continue }
+
+                $hasChildren = $true
+                $childName = [string]$item.Name
+                if ([string]::IsNullOrWhiteSpace($childName) -or $childName -match '[\r\n\\/]') {
+                    throw "Некорректное имя папки в MTP-пути '$FullPath': $childName"
+                }
+                $childPath = "$FullPath\$childName"
+                if ($item.IsLink) {
+                    Write-Warning "Пропущена ссылка: $childPath"
+                    continue
+                }
+
+                if (-not $LeafOnly) {
+                    $Names.Add($childName)
+                    continue
+                }
+
+                $childFolder = $item.GetFolder
+                if ($null -eq $childFolder) {
+                    throw "Не удалось открыть MTP-папку: $childPath"
+                }
+                Get-MtpFolderNames -Folder $childFolder -Name $childName -FullPath $childPath -Names $Names -LeafOnly $true -IncludeCurrentIfLeaf $true -Statistics $Statistics
+            }
+            finally {
+                Close-ShellObject $childFolder
+                Close-ShellObject $item
+            }
+        }
+        if (-not $hasChildren -and $IncludeCurrentIfLeaf) {
+            $Names.Add($Name)
+        }
+    }
+    finally {
+        Close-ShellObject $items
+    }
 }
 
-$nameSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($name in $names) { [void]$nameSet.Add($name) }
-$paths = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($entry in Get-DirectoryEntries -Path $SortPath -Kind $sortKind -Recursive) {
-    if ($nameSet.Contains($entry.Name) -and -not $paths.ContainsKey($entry.Name)) {
-        $paths.Add($entry.Name, $entry.FullName)
-        if ($paths.Count -eq $nameSet.Count) { break }
-    }
-}
+try {
+    $destination = Get-OutputFilePath -Path $OutputFile -Force:$Force
+    $names = [System.Collections.Generic.List[string]]::new()
+    $kind = Get-PathKind $SourcePath
 
-$index = 0
-$records = foreach ($name in $names) {
-    $path = if ($paths.ContainsKey($name)) { $paths[$name] } else { $name }
-    [pscustomobject]@{ Name = $name; Key = Get-OrderKey $path; Index = $index }
-    $index++
-}
-$ordered = @($records | Sort-Object -Property Key, Index)
-if ($Unique) {
-    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $ordered = @($ordered | Where-Object { $seen.Add($_.Name) })
-}
-$result = [string[]]@($ordered | ForEach-Object { $_.Name })
-$destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile)
-if ((Test-Path -LiteralPath $destination) -and -not $Force) {
-    throw "Файл результата уже существует: $destination. Для перезаписи укажите -Force."
-}
-if ($PSCmdlet.ShouldProcess($destination, "Записать $($result.Count) имён папок")) {
-    $directory = Split-Path -Parent $destination
-    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
-        [void](New-Item -ItemType Directory -Path $directory -Force)
+    Write-Output "Источник: $SourcePath"
+    Write-Output ('Режим: ' + $(if ($LeafOnly) { 'Конечные папки' } else { 'Непосредственные подпапки' }))
+
+    try {
+        if ($kind -eq 'FS') {
+            $root = Get-LocalFolder $SourcePath
+            Get-LocalFolderNames -Root $root -Names $names -LeafOnly ([bool]$LeafOnly) -IncludeRootIfLeaf ([bool]$IncludeRootIfLeaf)
+        }
+        else {
+            $mtp = Open-MtpFolder $SourcePath
+            try {
+                Get-MtpFolderNames -Folder $mtp.Folder -Name $mtp.RootName -FullPath $mtp.FullPath -Names $names -LeafOnly ([bool]$LeafOnly) -IncludeCurrentIfLeaf ([bool]$IncludeRootIfLeaf) -Statistics @{ Visited = 0 }
+            }
+            finally {
+                Close-ShellObject $mtp.Folder
+                Close-ShellObject $mtp.Shell
+            }
+        }
     }
-    $encoding = [System.Text.UTF8Encoding]::new($true)
-    [System.IO.File]::WriteAllLines($destination, $result, $encoding)
-    Write-Host "Сохранено имён: $($result.Count). Файл: $destination"
-    if ($paths.Count -lt $nameSet.Count) {
-        Write-Warning "Не найдено соответствий в каталоге сортировки: $($nameSet.Count - $paths.Count). Эти имена упорядочены по собственному имени."
+    finally {
+        Write-Progress -Activity 'Сбор имён папок' -Completed
     }
+
+    $collected = $names.Count
+    if ($Unique) {
+        $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $names = [string[]]@($names | Where-Object { $seen.Add($_) })
+    }
+
+    Write-Output "Собрано имён: $collected"
+    if ($Unique) {
+        Write-Output "После удаления повторов: $($names.Count)"
+    }
+    if ($PSCmdlet.ShouldProcess($destination, "Записать имена папок ($($names.Count))")) {
+        Write-FolderNameList -Destination $destination -Names ([string[]]$names) -Force:$Force
+        Write-Output "Файл сохранён: $destination"
+    }
+}
+catch {
+    Write-Error -Message "Не удалось собрать имена папок: $($_.Exception.Message)" -ErrorAction Continue
+    exit 1
 }
