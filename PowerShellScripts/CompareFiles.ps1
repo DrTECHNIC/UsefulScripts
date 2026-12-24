@@ -10,8 +10,8 @@
     Участки длиннее трёх неизменённых строк сворачиваются многоточием "...".
     Если параметр -OutputPath не задан, результат выводится в терминал с подсветкой
     (красный — старые строки, зелёный — новые). Если -OutputPath указан, в файл
-    записывается текстовая таблица без цветовых кодов. Существующий файл результата
-    не перезаписывается без -Force. Сравнение предназначено для UTF-8 текстов.
+    записывается текстовая таблица без цветовых кодов. Существующий файл результата
+    перезаписывается. Сравнение предназначено для текстов в кодировке UTF-8.
 
 .PARAMETER Path
     Путь к новой версии файла.
@@ -20,10 +20,10 @@
     Путь к старой версии файла.
 
 .PARAMETER OutputPath
-    Путь к файлу для сохранения результата в виде таблицы (необязательно).
+    Путь к файлу для сохранения результата в виде таблицы.
 
-.PARAMETER Force
-    Разрешает перезапись существующего файла результата.
+.PARAMETER Log
+    Выводить информационные сообщения
 
 .PARAMETER ShowHelp
     Выводит справку по использованию скрипта.
@@ -35,7 +35,7 @@
     .\CompareFiles.ps1 -Path "C:\Temp\new.txt" -OldPath "C:\Temp\old.txt" -OutputPath "C:\Temp\diff.txt"
 #>
 
-[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium', DefaultParameterSetName = 'Compare')]
+[CmdletBinding(DefaultParameterSetName = 'Compare')]
 param(
     [Parameter(ParameterSetName = 'Compare', Mandatory = $true, Position = 0)]
     [Alias('NewFile', 'NewPath')]
@@ -50,7 +50,7 @@ param(
     [string]$OutputPath,
 
     [Parameter(ParameterSetName = 'Compare')]
-    [switch]$Force,
+    [switch]$Log,
 
     [Parameter(ParameterSetName = 'Help', Mandatory = $true)]
     [Alias('h')]
@@ -65,14 +65,13 @@ if ($PSCmdlet.ParameterSetName -eq 'Help') {
 === Сравнение двух файлов ===
 
 Использование:
-  .\$scriptName -Path <новый_файл> -OldPath <старый_файл> [-OutputPath <файл_результата>] [-Force] [-WhatIf]
+  .\$scriptName -Path <новый_файл> -OldPath <старый_файл> [-OutputPath <файл_результата>] [-Log]
 
 Параметры:
   -Path (-NewFile)          Путь к новой версии файла.
   -OldPath (-OldFile)       Путь к старой версии файла.
   -OutputPath (-OutputFile) Путь к файлу для сохранения результата в виде таблицы.
-  -Force                  Разрешить перезапись файла результата.
-  -WhatIf                 Предварительный просмотр записи файла.
+  -Log                      Выводить информационные сообщения.
   -ShowHelp (-h)            Показать эту справку.
 
 Правила вывода:
@@ -405,6 +404,26 @@ $oldLines = [System.IO.File]::ReadAllLines($resolvedOld, $utf8Strict)
 
 $diffItems = [PSWorkbenchFileDiff]::Compare($oldLines, $newLines)
 
+function Write-ComparisonLog {
+    param([string]$ResultPath)
+
+    if (-not $Log) {
+        return
+    }
+
+    $removedCount = @($diffItems | Where-Object { $_.Kind -eq '-' }).Count
+    $addedCount = @($diffItems | Where-Object { $_.Kind -eq '+' }).Count
+
+    Write-Host "=== Сравнение файлов завершено ==="
+    Write-Host ("Новая версия : {0}" -f $resolvedNew)
+    Write-Host ("Старая версия: {0}" -f $resolvedOld)
+    Write-Host ("Удалено строк: {0}" -f $removedCount)
+    Write-Host ("Добавлено    : {0}" -f $addedCount)
+    if ($ResultPath) {
+        Write-Host ("Результат    : {0}" -f $ResultPath)
+    }
+}
+
 # ---------------------------------------------------------------
 # Вариант 1: запись таблицы в выходной файл (без цветовых кодов)
 # ---------------------------------------------------------------
@@ -415,8 +434,8 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
         throw 'Файл результата не может совпадать ни с одним из сравниваемых файлов.'
     }
 
-    if ((Test-Path -LiteralPath $resolvedOut) -and -not $Force) {
-        throw "Файл результата уже существует: $resolvedOut. Для перезаписи укажите -Force."
+    if (Test-Path -LiteralPath $resolvedOut -PathType Container) {
+        throw "Вместо файла результата указана папка: $resolvedOut"
     }
 
     $tableLines = New-Object 'System.Collections.Generic.List[string]'
@@ -446,36 +465,27 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
         }
     }
 
-    if (-not $PSCmdlet.ShouldProcess($resolvedOut, 'Записать результаты сравнения')) {
-        return
-    }
-
     $outDir = Split-Path -Parent $resolvedOut
-    if ($outDir -and -not (Test-Path -LiteralPath $outDir -PathType Container)) {
-        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-    }
-
-    # CreateNew исключает случайную перезапись при параллельном создании файла.
-    $mode = if ($Force) { [System.IO.FileMode]::Create } else { [System.IO.FileMode]::CreateNew }
-    $stream = New-Object System.IO.FileStream($resolvedOut, $mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    [void][System.IO.Directory]::CreateDirectory($outDir)
+    $temporary = [System.IO.Path]::Combine($outDir, [guid]::NewGuid().ToString('N') + '.tmp')
     try {
-        $writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($true))
-        try {
-            foreach ($line in $tableLines) { $writer.WriteLine($line) }
+        [System.IO.File]::WriteAllLines($temporary, $tableLines.ToArray(), [System.Text.UTF8Encoding]::new($true))
+
+        # Существующий отчёт заменяется только после успешной записи новой таблицы.
+        if ([System.IO.File]::Exists($resolvedOut)) {
+            [System.IO.File]::Replace($temporary, $resolvedOut, [NullString]::Value)
         }
-        finally { $writer.Dispose() }
+        else {
+            [System.IO.File]::Move($temporary, $resolvedOut)
+        }
     }
-    finally { $stream.Dispose() }
+    finally {
+        if ([System.IO.File]::Exists($temporary)) {
+            [System.IO.File]::Delete($temporary)
+        }
+    }
 
-    $removedCount = @($diffItems | Where-Object { $_.Kind -eq '-' }).Count
-    $addedCount   = @($diffItems | Where-Object { $_.Kind -eq '+' }).Count
-
-    Write-Output "=== Сравнение файлов завершено ==="
-    Write-Output ("Новая версия : {0}" -f $resolvedNew)
-    Write-Output ("Старая версия: {0}" -f $resolvedOld)
-    Write-Output ("Удалено строк: {0}" -f $removedCount)
-    Write-Output ("Добавлено    : {0}" -f $addedCount)
-    Write-Output ("Результат    : {0}" -f $resolvedOut)
+    Write-ComparisonLog -ResultPath $resolvedOut
     exit 0
 }
 
@@ -484,6 +494,7 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
 # ---------------------------------------------------------------
 if ($diffItems.Count -eq 0) {
     Write-Output 'Файлы идентичны — различий не найдено.'
+    Write-ComparisonLog
     exit 0
 }
 
@@ -520,3 +531,5 @@ foreach ($item in $diffItems) {
         }
     }
 }
+
+Write-ComparisonLog
