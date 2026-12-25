@@ -8,8 +8,10 @@
     соответствующие папки в SortPath рекурсивно, без учёта регистра.
     Если одно имя встречается в нескольких папках, используется первый
     найденный путь. Поиск прекращается, когда найдены все имена.
-    Сортирует по полным путям: спецсимволы, цифры, латиница, кириллица
-    (Ё после Е). Имена, для которых путь не найден, сортируются по имени.
+    Сортирует по полным путям в следующем порядке: спецсимволы, цифры,
+    английский алфавит, русский алфавит (Ё после Е), остальные алфавиты.
+    Регистр букв не учитывается. Прочие буквы упорядочиваются по коду Unicode.
+    Имена, для которых путь не найден, сортируются по имени.
     Поддерживает файловую систему и MTP-устройства через Windows Shell.
     Ссылки и точки повторной обработки пропускаются.
     Повторяющиеся имена сохраняются. Если указан OutputFile, результат
@@ -211,9 +213,18 @@ function Write-FolderNameList {
 function Get-SortKey {
     param([string]$Text)
 
+    # Составные буквы, например Е с диакритикой, сравниваются как один символ.
+    $Text = $Text.Normalize([Text.NormalizationForm]::FormC)
     $builder = [Text.StringBuilder]::new()
-    foreach ($character in $Text.ToCharArray()) {
-        $code = [int]$character
+    for ($index = 0; $index -lt $Text.Length; $index += $length) {
+        $length = if ([char]::IsSurrogatePair($Text, $index)) { 2 } else { 1 }
+        $code = if ($length -eq 2) {
+            [char]::ConvertToUtf32($Text, $index)
+        }
+        else {
+            [int]$Text[$index]
+        }
+
         if ($code -ge 0x0430 -and $code -le 0x044F) {
             $code -= 0x20
         }
@@ -235,15 +246,22 @@ function Get-SortKey {
             $group = 2
             $weight = $code - 0x0041
         }
-        elseif ($code -ge 0x0030 -and $code -le 0x0039) {
+        elseif ([char]::IsDigit($Text, $index)) {
             $group = 1
-            $weight = $code - 0x0030
+            $weight = [Globalization.CharUnicodeInfo]::GetDecimalDigitValue($Text, $index)
+        }
+        elseif ([char]::IsLetter($Text, $index)) {
+            $group = 4
+            $upper = $Text.Substring($index, $length).ToUpperInvariant()
+            $weight = [char]::ConvertToUtf32($upper, 0)
         }
         else {
             $group = 0
             $weight = $code
         }
-        [void]$builder.AppendFormat([Globalization.CultureInfo]::InvariantCulture, '{0}{1:D5}', $group, $weight)
+
+        # Семь разрядов охватывают все кодовые точки Unicode, включая дополнительные плоскости.
+        [void]$builder.AppendFormat([Globalization.CultureInfo]::InvariantCulture, '{0}{1:D7}', $group, $weight)
     }
     return $builder.ToString()
 }
@@ -356,7 +374,7 @@ try {
         }
     }
 
-    $missing = @($nameSet | Where-Object { -not $map.ContainsKey($_) } | Sort-Object)
+    $missing = @($nameSet | Where-Object { -not $map.ContainsKey($_) } | Sort-Object -Property @{ Expression = { Get-SortKey $_ } })
     $index = 0
     $records = foreach ($name in $names) {
         $fullPath = if ($map.ContainsKey($name)) { $map[$name] } else { $name }
