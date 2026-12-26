@@ -9,6 +9,7 @@
     Имена и содержимое файлов, полные и относительные пути не сравниваются.
     Исходные папки не включаются в списки. Имена сравниваются без учёта
     регистра; повторения одного имени внутри каталога учитываются один раз.
+    Расхождения сортируются по полным путям, независимо от флага ShowPaths.
     Поддерживает локальные и сетевые каталоги, а также MTP-устройства
     в Windows. Пути MTP указываются как в Проводнике.
     Учитываются скрытые папки и папки, доступные через Windows Shell.
@@ -82,13 +83,18 @@ function Add-LeafFolder {
     param(
         [System.Collections.Generic.Dictionary[string, object]]$Folders,
         [string]$Name,
-        [string]$RelativePath
+        [string]$RelativePath,
+        [string]$FullPath
     )
 
     if (-not $Folders.ContainsKey($Name)) {
-        $Folders.Add($Name, [System.Collections.Generic.List[string]]::new())
+        $Folders.Add($Name, [System.Collections.Generic.List[object]]::new())
     }
-    $Folders[$Name].Add($RelativePath)
+    $Folders[$Name].Add([pscustomobject]@{
+        Name = $Name
+        RelativePath = $RelativePath
+        FullPath = $FullPath
+    })
 }
 
 function Get-FileSystemLeafNames {
@@ -125,7 +131,7 @@ function Get-FileSystemLeafNames {
                 $firstFile = Get-ChildItem -LiteralPath $folder.FullName -File -Force |
                     Select-Object -First 1
                 if ($null -ne $firstFile) {
-                    Add-LeafFolder -Folders $folders -Name $folder.Name -RelativePath $entry.RelativePath
+                    Add-LeafFolder -Folders $folders -Name $folder.Name -RelativePath $entry.RelativePath -FullPath $folder.FullName
                 }
             }
             continue
@@ -256,7 +262,7 @@ function Add-MtpLeafNames {
     })
     if ($sub.Count -eq 0) {
         if (-not $IsRoot -and $hasFile) {
-            Add-LeafFolder -Folders $Folders -Name $Name -RelativePath $RelativePath
+            Add-LeafFolder -Folders $Folders -Name $Name -RelativePath $RelativePath -FullPath $FullPath
         }
         return
     }
@@ -331,6 +337,32 @@ function Get-LeafFolderNames {
     return ,(Get-MtpLeafNames -RootPath $RootPath)
 }
 
+function Get-SortedDifferences {
+    param(
+        [System.Collections.Generic.Dictionary[string, object]]$Folders,
+        [AllowEmptyCollection()]
+        [string[]]$Names,
+        [switch]$ShowPaths
+    )
+
+    $entries = @(foreach ($name in $Names) {
+        foreach ($folder in $Folders[$name]) {
+            $folder
+        }
+    })
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+    # Даже при выводе только имён порядок определяется полными путями.
+    foreach ($folder in ($entries | Sort-Object -Property FullPath)) {
+        if ($ShowPaths) {
+            $folder.RelativePath
+        }
+        elseif ($seen.Add($folder.Name)) {
+            $folder.Name
+        }
+    }
+}
+
 if ($Log) {
     Write-Host 'Сканирование первой папки' -ForegroundColor Cyan
 }
@@ -341,18 +373,11 @@ if ($Log) {
 }
 $second = Get-LeafFolderNames -RootPath $ComparePath
 
-$onlyFirst = @($first.psbase.Keys | Where-Object { -not $second.ContainsKey($_) } | Sort-Object)
-$onlySecond = @($second.psbase.Keys | Where-Object { -not $first.ContainsKey($_) } | Sort-Object)
+$onlyFirst = @($first.psbase.Keys | Where-Object { -not $second.ContainsKey($_) })
+$onlySecond = @($second.psbase.Keys | Where-Object { -not $first.ContainsKey($_) })
 
-# Пути влияют только на представление результата, а не на сравнение имён.
-if ($ShowPaths) {
-    $displayFirst = @($onlyFirst | ForEach-Object { $first[$_] } | Sort-Object)
-    $displaySecond = @($onlySecond | ForEach-Object { $second[$_] } | Sort-Object)
-}
-else {
-    $displayFirst = $onlyFirst
-    $displaySecond = $onlySecond
-}
+$displayFirst = @(Get-SortedDifferences -Folders $first -Names $onlyFirst -ShowPaths:$ShowPaths)
+$displaySecond = @(Get-SortedDifferences -Folders $second -Names $onlySecond -ShowPaths:$ShowPaths)
 
 $report = @(
     'Итоги сравнения непустых конечных папок'
