@@ -14,7 +14,7 @@
     Каталог с файлами. По умолчанию текущий каталог.
 .PARAMETER StartNumber
     Первый номер в новой последовательности.
-.PARAMETER MinDigits
+.PARAMETER Digits
     Минимальное число цифр в номере (от 1 до 99). Псевдоним: Digits.
     По умолчанию ширина определяется по последнему номеру.
 .PARAMETER LogPath
@@ -24,7 +24,7 @@
 .PARAMETER ShowHelp
     Выводит справку.
 .EXAMPLE
-    .\RenameByName.ps1 -Path 'C:\Документы' -StartNumber 100 -MinDigits 4 -WhatIf
+    .\RenameByName.ps1 -Path 'C:\Документы' -StartNumber 100 -Digits 4 -WhatIf
 .EXAMPLE
     .\RenameByName.ps1 -Path 'C:\Документы' -LogPath 'C:\Logs\names.json'
 .EXAMPLE
@@ -38,7 +38,7 @@ param(
     [Parameter(ParameterSetName = 'Rename')]
     [ValidateRange(1, 99)]
     [Alias('Digits')]
-    [int]$MinDigits = 1,
+    [int]$Digits = 1,
 
     [Parameter(ParameterSetName = 'Rename')]
     [ValidateRange(1, [int]::MaxValue)]
@@ -187,7 +187,7 @@ try {
         }))
         if ($files.Count -eq 0) { Write-Output 'Файлы с числовым префиксом не найдены.'; return }
         $entries = @()
-        $width = [Math]::Max($MinDigits, ([long]$StartNumber + $files.Count - 1).ToString().Length)
+        $width = [Math]::Max($Digits, ([long]$StartNumber + $files.Count - 1).ToString().Length)
         for ($i = 0; $i -lt $files.Count; $i++) {
             $target = ('{0:D' + $width + '}' ) -f ([long]$StartNumber + $i)
             $target += $files[$i].File.Extension
