@@ -15,7 +15,7 @@
 .PARAMETER StartNumber
     Первый номер в новой последовательности.
 .PARAMETER Digits
-    Минимальное число цифр в номере (от 1 до 99). Псевдоним: Digits.
+    Минимальное число цифр в номере (от 1 до 99).
     По умолчанию ширина определяется по последнему номеру.
 .PARAMETER LogPath
     Путь к JSON-журналу. Существующий журнал не перезаписывается.
@@ -37,7 +37,6 @@ param(
 
     [Parameter(ParameterSetName = 'Rename')]
     [ValidateRange(1, 99)]
-    [Alias('Digits')]
     [int]$Digits = 1,
 
     [Parameter(ParameterSetName = 'Rename')]
