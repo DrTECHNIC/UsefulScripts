@@ -12,7 +12,8 @@
 .PARAMETER Path
     Каталог с файлами. По умолчанию текущий каталог.
 .PARAMETER Digits
-    Минимальное число цифр в номере (от 1 до 99).
+    Минимальное число цифр в номере (от 1 до 99).
+    По умолчанию ширина определяется по последнему номеру.
 .PARAMETER StartNumber
     Первый номер (положительное целое число).
 .PARAMETER LogPath
@@ -33,7 +34,7 @@ param(
 
     [Parameter(ParameterSetName = 'Rename')]
     [ValidateRange(1, 99)]
-    [int]$Digits = 3,
+    [int]$Digits = 1,
 
     [Parameter(ParameterSetName = 'Rename')]
     [ValidateRange(1, [int]::MaxValue)]

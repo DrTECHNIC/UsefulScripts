@@ -14,7 +14,8 @@
 .PARAMETER DateType
     LastWriteTime, CreationTime или LastAccessTime.
 .PARAMETER Digits
-    Минимальное количество цифр; 0 означает автоматический выбор (не менее 3).
+    Минимальное число цифр в номере (от 1 до 99).
+    Значение 0 (по умолчанию) – ширина определяется по последнему номеру.
 .PARAMETER StartNumber
     Первый номер последовательности.
 .PARAMETER LogPath
@@ -181,7 +182,7 @@ try {
             return $comparison
         }))
         $entries = @()
-        $width = [Math]::Max($(if ($Digits -eq 0) { 3 } else { $Digits }), ([long]$StartNumber + $files.Count - 1).ToString().Length)
+        $width = [Math]::Max($Digits, ([long]$StartNumber + $files.Count - 1).ToString().Length)
         for ($i = 0; $i -lt $files.Count; $i++) {
             $target = ('{0:D' + $width + '}' ) -f ([long]$StartNumber + $i)
             $target += $files[$i].Extension
