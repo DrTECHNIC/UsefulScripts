@@ -147,19 +147,24 @@ def show_sort(
             print(f"Минимум перемещений: {min_moves}", file=stream)
             print(f"Минимум перепрыгиваний: {min_crossings}", file=stream)
         for step, (start, end) in enumerate(moves, start=1):
-            item = current.pop(start)
-            current.insert(end, item)
+            item = current[start]
+            if short:
+                arrow = "↑" if end < start else "↓"
+                if end == len(current) - 1:
+                    anchor_index = end
+                    target = f"{shorten_element(current[anchor_index])}•"
+                else:
+                    anchor_index = end if end < start else end + 1
+                    target = f"•{shorten_element(current[anchor_index])}"
+                print(
+                    f"{step:0{step_width}d}) [{start + 1}] {shorten_element(item)} "
+                    f"{arrow} [{anchor_index + 1}] {target}",
+                    file=stream,
+                )
+            current.insert(end, current.pop(start))
             crossings = abs(end - start)
             total_crossings += crossings
             if short:
-                if end < len(current) - 1:
-                    target = f"•{shorten_element(current[end + 1])}"
-                else:
-                    target = f"{shorten_element(current[end - 1])}•"
-                print(
-                    f"{step:0{step_width}d}) {shorten_element(item)} -> {target}",
-                    file=stream,
-                )
                 continue
             print(
                 f"\nШаг {step}. Перемещение элемента {item!r} "
