@@ -12,6 +12,9 @@
     английский алфавит, русский алфавит (Ё после Е), остальные алфавиты.
     Регистр букв не учитывается. Прочие буквы упорядочиваются по коду Unicode.
     Имена, для которых путь не найден, сортируются по имени.
+    С флагом ShortNames после сортировки сохраняются кратчайшие начала имён,
+    различающие их в исходном списке без учёта регистра. Имя, целиком
+    совпадающее с началом другого имени, сохраняется полностью.
     Поддерживает файловую систему и MTP-устройства через Windows Shell.
     Ссылки и точки повторной обработки пропускаются.
     Повторяющиеся имена сохраняются. Если указан OutputFile, результат
@@ -24,6 +27,8 @@
     Папка, в которой ищутся пути для сортировки.
 .PARAMETER OutputFile
     Путь к файлу результату
+.PARAMETER ShortNames
+    Сокращать имена до минимальных однозначных префиксов
 .PARAMETER Log
     Выводить информационные сообщения
 .PARAMETER ShowHelp
@@ -32,6 +37,8 @@
     .\SortFolderNames.ps1 -InputFile '.\names.txt' -SortPath 'D:\Backup\Music' -OutputFile '.\sorted.txt'
 .EXAMPLE
     .\SortFolderNames.ps1 -InputFile '.\names.txt' -SortPath 'D:\Backup\Music'
+.EXAMPLE
+    .\SortFolderNames.ps1 -InputFile '.\names.txt' -SortPath 'D:\Backup\Music' -OutputFile '.\short.txt' -ShortNames
 #>
 [CmdletBinding(DefaultParameterSetName = 'Sort')]
 param(
@@ -46,6 +53,9 @@ param(
     [Parameter(ParameterSetName = 'Sort', Position = 2)]
     [AllowEmptyString()]
     [string]$OutputFile,
+
+    [Parameter(ParameterSetName = 'Sort')]
+    [switch]$ShortNames,
 
     [Parameter(ParameterSetName = 'Sort')]
     [switch]$Log,
@@ -266,6 +276,71 @@ function Get-SortKey {
     return $builder.ToString()
 }
 
+function Get-CommonPrefixLength {
+    param([string]$First, [string]$Second)
+
+    $low = 0
+    $high = [Math]::Min($First.Length, $Second.Length)
+    while ($low -lt $high) {
+        $middle = $low + [int][Math]::Ceiling(($high - $low) / 2.0)
+        if ([string]::Compare($First, 0, $Second, 0, $middle, [StringComparison]::OrdinalIgnoreCase) -eq 0) {
+            $low = $middle
+        }
+        else {
+            $high = $middle - 1
+        }
+    }
+
+    return $low
+}
+
+function Get-ShortFolderNames {
+    param([AllowEmptyCollection()][string[]]$Names)
+
+    $unique = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $Names) {
+        [void]$unique.Add($name)
+    }
+
+    $ordered = [string[]]::new($unique.Count)
+    $unique.CopyTo($ordered)
+    [array]::Sort($ordered, [StringComparer]::OrdinalIgnoreCase)
+
+    $widths = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
+    $previous = 0
+    # В лексикографическом порядке достаточно сравнить имя с двумя соседями.
+    for ($i = 0; $i -lt $ordered.Length; $i++) {
+        $name = $ordered[$i]
+        $next = if ($i + 1 -lt $ordered.Length) {
+            Get-CommonPrefixLength -First $name -Second $ordered[$i + 1]
+        }
+        else {
+            0
+        }
+
+        $widths.Add($name, [Math]::Min($name.Length, [Math]::Max($previous, $next) + 1))
+        $previous = $next
+    }
+
+    foreach ($name in $Names) {
+        $width = $widths[$name]
+        if ($width -ge $name.Length) {
+            $name
+            continue
+        }
+
+        # Не разрываем составные символы или суррогатные пары Unicode.
+        $end = $name.Length
+        foreach ($offset in [Globalization.StringInfo]::ParseCombiningCharacters($name)) {
+            if ($offset -ge $width) {
+                $end = $offset
+                break
+            }
+        }
+        $name.Substring(0, $end)
+    }
+}
+
 function Add-FolderMatch {
     param([string]$Name, [string]$Path)
 
@@ -387,6 +462,10 @@ try {
     }
     $sortedNames = [string[]]@($records | Where-Object { $null -ne $_ } |
         Sort-Object -Property Key, Index | Select-Object -ExpandProperty Name)
+
+    if ($ShortNames) {
+        $sortedNames = [string[]]@(Get-ShortFolderNames -Names $sortedNames)
+    }
 
     Write-FolderNameList -Destination $outFull -Names $sortedNames
 
