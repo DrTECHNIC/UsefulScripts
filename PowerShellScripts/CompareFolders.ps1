@@ -14,8 +14,13 @@
     Пути задаются относительно этого корня, по одному на строку.
     path/to/folder/ исключает только указанную папку, а path/to/folder/* –
     её саму и все вложенные папки. Путь без завершающего разделителя
-    равнозначен path/to/folder/. Пустые строки и строки, начинающиеся
-    с #, пропускаются. Регистр букв в путях не учитывается.
+    равнозначен path/to/folder/. Знак ! в начале строки разрешает
+    обработку папки или поддерева: !path/to/folder/ или !path/to/folder/*.
+    При совпадении нескольких правил действует последнее из них.
+    Вложенные разрешения учитываются даже внутри исключённых поддеревьев.
+    Пустые строки и строки, начинающиеся с #, пропускаются.
+    Регистр букв в путях не учитывается. Префикс ./ позволяет указать
+    имя, начинающееся с ! или #.
     При отсутствии файла исключения не применяются.
     Поддерживает локальные и сетевые каталоги, а также MTP-устройства
     в Windows. Пути MTP указываются как в Проводнике.
@@ -86,6 +91,59 @@ function Get-TreeBranch {
     }
 }
 
+function Find-ScanIgnoreRules {
+    param([hashtable]$Rules, [string]$RelativePath)
+
+    $subtree = $null
+    $ancestor = $RelativePath
+    while ($ancestor) {
+        if ($Rules.Subtrees.ContainsKey($ancestor)) {
+            $rule = $Rules.Subtrees[$ancestor]
+            if ($null -eq $subtree -or $rule.Order -gt $subtree.Order) {
+                $subtree = $rule
+            }
+        }
+
+        $separator = $ancestor.LastIndexOf([char]92)
+        if ($separator -lt 0) {
+            break
+        }
+        $ancestor = $ancestor.Substring(0, $separator)
+    }
+
+    $folder = $subtree
+    if ($Rules.Folders.ContainsKey($RelativePath)) {
+        $rule = $Rules.Folders[$RelativePath]
+        if ($null -eq $folder -or $rule.Order -gt $folder.Order) {
+            $folder = $rule
+        }
+    }
+
+    return @{
+        Folders = $folder
+        Subtrees = $subtree
+    }
+}
+
+function Get-ScanIgnoreDecision {
+    param([hashtable]$Rules, [string]$RelativePath)
+
+    if ($Rules.Folders.psbase.Count -eq 0 -and $Rules.Subtrees.psbase.Count -eq 0) {
+        return @{ SkipFolder = $false; SkipTree = $false }
+    }
+
+    $match = Find-ScanIgnoreRules -Rules $Rules -RelativePath $RelativePath
+    $skipFolder = $null -ne $match.Folders -and -not $match.Folders.Include
+    # Ветви с разрешёнными потомками нельзя отсекать целиком.
+    $skipTree = $skipFolder -and $null -ne $match.Subtrees -and -not $match.Subtrees.Include -and
+        -not $Rules.OpenBranches.Contains($RelativePath)
+
+    return @{
+        SkipFolder = $skipFolder
+        SkipTree = $skipTree
+    }
+}
+
 function ConvertTo-ScanIgnoreRules {
     param(
         [AllowEmptyCollection()][string[]]$Lines = @(),
@@ -93,8 +151,9 @@ function ConvertTo-ScanIgnoreRules {
     )
 
     $rules = @{
-        Folders = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        Subtrees = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Folders = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        Subtrees = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        OpenBranches = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     }
 
     for ($i = 0; $i -lt $Lines.Length; $i++) {
@@ -103,7 +162,9 @@ function ConvertTo-ScanIgnoreRules {
             continue
         }
 
-        $relative = $line.Replace('/', '\')
+        $include = $line.StartsWith('!')
+        $relative = if ($include) { $line.Substring(1) } else { $line }
+        $relative = $relative.Replace('/', '\')
         if ($relative.StartsWith('.\')) {
             $relative = $relative.Substring(2)
         }
@@ -118,15 +179,44 @@ function ConvertTo-ScanIgnoreRules {
 
         # Разрешены только пути от корня и завершающее /*.
         $invalidSegment = @($relative -split '\\' | Where-Object { $_ -in @('', '.', '..') })
-        if ($invalidSegment.Count -gt 0 -or $relative -match '[*?:<>|"\x00-\x1F]') {
+        if (-not $relative -or $invalidSegment.Count -gt 0 -or $relative -match '[*?:<>|"\x00-\x1F]') {
             throw "Некорректное правило в файле '${Source}', строка $($i + 1): $line"
         }
 
+        $rule = [pscustomobject]@{
+            Path = $relative
+            Include = $include
+            Order = $i
+        }
         if ($recursive) {
-            [void]$rules.Subtrees.Add($relative)
+            $rules.Subtrees[$relative] = $rule
         }
         else {
-            [void]$rules.Folders.Add($relative)
+            $rules.Folders[$relative] = $rule
+        }
+    }
+
+    # Отмечаем только ветви с разрешениями, не отменёнными последующими правилами.
+    foreach ($scope in @('Folders', 'Subtrees')) {
+        foreach ($rule in $rules[$scope].psbase.Values) {
+            if (-not $rule.Include) {
+                continue
+            }
+
+            $match = Find-ScanIgnoreRules -Rules $rules -RelativePath $rule.Path
+            if ($match[$scope].Order -ne $rule.Order) {
+                continue
+            }
+
+            $ancestor = $rule.Path
+            while ($ancestor) {
+                [void]$rules.OpenBranches.Add($ancestor)
+                $separator = $ancestor.LastIndexOf([char]92)
+                if ($separator -lt 0) {
+                    break
+                }
+                $ancestor = $ancestor.Substring(0, $separator)
+            }
         }
     }
 
@@ -195,8 +285,9 @@ function Get-FileSystemLeafNames {
         $entry = $pending.Pop()
         $folder = $entry.Folder
         $isRoot = $folder.FullName -eq $root.FullName
-        $skipTree = $ignore.Subtrees.Contains($entry.RelativePath)
-        $skipFolder = $skipTree -or $ignore.Folders.Contains($entry.RelativePath)
+        $decision = Get-ScanIgnoreDecision -Rules $ignore -RelativePath $entry.RelativePath
+        $skipTree = $decision.SkipTree
+        $skipFolder = $decision.SkipFolder
         if ($Log) {
             $suffix = if ($skipTree) { ' [исключено поддерево]' }
             elseif ($skipFolder) { ' [исключена папка]' }
@@ -403,7 +494,8 @@ function Add-MtpLeafNames {
         [hashtable]$Ignore,
         [string]$RelativePath = '',
         [string]$Prefix = '',
-        [switch]$IsRoot
+        [switch]$IsRoot,
+        [switch]$SkipFolder
     )
 
     $hasFile = $false
@@ -416,7 +508,7 @@ function Add-MtpLeafNames {
         }
     })
     if ($sub.Count -eq 0) {
-        if (-not $IsRoot -and $hasFile -and -not $Ignore.Folders.Contains($RelativePath)) {
+        if (-not $IsRoot -and $hasFile -and -not $SkipFolder) {
             Add-LeafFolder -Folders $Folders -Name $Name -RelativePath $RelativePath -FullPath $FullPath
         }
         return
@@ -438,10 +530,11 @@ function Add-MtpLeafNames {
             $childName
         }
         $branch = Get-TreeBranch -Prefix $Prefix -IsLast ($index -eq $sub.Count)
-        $skipTree = $Ignore.Subtrees.Contains($childRelativePath)
+        $decision = Get-ScanIgnoreDecision -Rules $Ignore -RelativePath $childRelativePath
+        $skipTree = $decision.SkipTree
         if ($Log) {
             $suffix = if ($skipTree) { ' [исключено поддерево]' }
-            elseif ($Ignore.Folders.Contains($childRelativePath)) { ' [исключена папка]' }
+            elseif ($decision.SkipFolder) { ' [исключена папка]' }
             else { '' }
             Write-Host ($branch.LinePrefix + $childName + $suffix)
         }
@@ -453,7 +546,7 @@ function Add-MtpLeafNames {
         if ($null -eq $childFolder) {
             throw "Не удалось открыть MTP-папку: $childPath"
         }
-        Add-MtpLeafNames -Folder $childFolder -Name $childName -FullPath $childPath -Folders $Folders -Ignore $Ignore -RelativePath $childRelativePath -Prefix $branch.ChildPrefix
+        Add-MtpLeafNames -Folder $childFolder -Name $childName -FullPath $childPath -Folders $Folders -Ignore $Ignore -RelativePath $childRelativePath -Prefix $branch.ChildPrefix -SkipFolder:$($decision.SkipFolder)
     }
 }
 
