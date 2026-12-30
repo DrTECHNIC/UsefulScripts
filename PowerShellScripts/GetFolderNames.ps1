@@ -2,12 +2,12 @@
 # PSWorkbench:Target=Directory
 <#
 .SYNOPSIS
-    Собирает имена конечных папок и сохраняет их в текстовый файл.
+    Собирает имена папок, содержащих файлы, и сохраняет их в текстовый файл.
 .DESCRIPTION
-    Рекурсивно обходит вложенные папки и собирает имена только тех,
-    у которых нет подпапок. Наличие файлов внутри папки не влияет
-    на результат. Исходная папка не включается в список, повторяющиеся
-    имена сохраняются.
+    Рекурсивно обходит вложенные папки и собирает имена тех, в которых
+    непосредственно находится хотя бы один файл, в том числе скрытый.
+    Наличие подпапок не влияет на результат. Исходная папка не включается
+    в список, повторяющиеся имена сохраняются.
     Поддерживает файловую систему и MTP-устройства через Windows Shell.
     Ссылки и точки повторной обработки пропускаются.
     С флагом Log папки отображаются в виде дерева по мере обхода.
@@ -243,11 +243,12 @@ function Get-LocalFolderNames {
         $children = @(Get-ChildItem -LiteralPath $folder.FullName -Directory -Force)
         $stats.Visited++
 
-        if ($children.Count -eq 0) {
-            if (-not $isRoot) {
+        if (-not $isRoot) {
+            $firstFile = Get-ChildItem -LiteralPath $folder.FullName -File -Force |
+                Select-Object -First 1
+            if ($null -ne $firstFile) {
                 $names.Add($folder.Name)
             }
-            continue
         }
 
         # Ссылки не обходятся, поэтому не учитываем их при выборе последней ветви.
@@ -273,14 +274,19 @@ function Get-LocalFolderNames {
 function Invoke-SrcWalk {
     param($Folder, [string]$Name, [string]$RelPath, [string]$Prefix = '', [switch]$IsRoot)
 
-    $sub = @($Folder.Items() | Where-Object { $_.IsFolder })
+    $hasFile = $false
+    $sub = @(foreach ($item in $Folder.Items()) {
+        if ($item.IsFolder) {
+            $item
+        }
+        else {
+            $hasFile = $true
+        }
+    })
     $stats.Visited++
 
-    if ($sub.Count -eq 0) {
-        if (-not $IsRoot) {
-            $names.Add($Name)
-        }
-        return
+    if (-not $IsRoot -and $hasFile) {
+        $names.Add($Name)
     }
 
     $index = 0

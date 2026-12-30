@@ -10,6 +10,13 @@
     Исходные папки не включаются в списки. Имена сравниваются без учёта
     регистра; повторения одного имени внутри каталога учитываются один раз.
     Расхождения сортируются по полным путям, независимо от флага ShowPaths.
+    В корне каждого каталога можно разместить файл .scanignore в UTF-8.
+    Пути задаются относительно этого корня, по одному на строку.
+    path/to/folder/ исключает только указанную папку, а path/to/folder/* –
+    её саму и все вложенные папки. Путь без завершающего разделителя
+    равнозначен path/to/folder/. Пустые строки и строки, начинающиеся
+    с #, пропускаются. Регистр букв в путях не учитывается.
+    При отсутствии файла исключения не применяются.
     Поддерживает локальные и сетевые каталоги, а также MTP-устройства
     в Windows. Пути MTP указываются как в Проводнике.
     Учитываются скрытые папки и папки, доступные через Windows Shell.
@@ -79,6 +86,72 @@ function Get-TreeBranch {
     }
 }
 
+function ConvertTo-ScanIgnoreRules {
+    param(
+        [AllowEmptyCollection()][string[]]$Lines = @(),
+        [string]$Source
+    )
+
+    $rules = @{
+        Folders = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Subtrees = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    }
+
+    for ($i = 0; $i -lt $Lines.Length; $i++) {
+        $line = $Lines[$i].Trim()
+        if (-not $line -or $line.StartsWith('#')) {
+            continue
+        }
+
+        $relative = $line.Replace('/', '\')
+        if ($relative.StartsWith('.\')) {
+            $relative = $relative.Substring(2)
+        }
+
+        $recursive = $relative.EndsWith('\*')
+        if ($recursive) {
+            $relative = $relative.Substring(0, $relative.Length - 2)
+        }
+        elseif ($relative.EndsWith('\')) {
+            $relative = $relative.Substring(0, $relative.Length - 1)
+        }
+
+        # Разрешены только пути от корня и завершающее /*.
+        $invalidSegment = @($relative -split '\\' | Where-Object { $_ -in @('', '.', '..') })
+        if ($invalidSegment.Count -gt 0 -or $relative -match '[*?:<>|"\x00-\x1F]') {
+            throw "Некорректное правило в файле '${Source}', строка $($i + 1): $line"
+        }
+
+        if ($recursive) {
+            [void]$rules.Subtrees.Add($relative)
+        }
+        else {
+            [void]$rules.Folders.Add($relative)
+        }
+    }
+
+    return $rules
+}
+
+function Get-FileSystemScanIgnore {
+    param([IO.DirectoryInfo]$Root)
+
+    $ignorePath = Join-Path $Root.FullName '.scanignore'
+    try {
+        $file = Get-Item -LiteralPath $ignorePath -Force -ErrorAction Stop
+    }
+    catch [System.Management.Automation.ItemNotFoundException] {
+        return (ConvertTo-ScanIgnoreRules -Source $ignorePath)
+    }
+
+    if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Ожидается обычный файл правил исключения: $ignorePath"
+    }
+
+    $lines = [IO.File]::ReadAllLines($file.FullName, [Text.UTF8Encoding]::new($false, $true))
+    return (ConvertTo-ScanIgnoreRules -Lines $lines -Source $ignorePath)
+}
+
 function Add-LeafFolder {
     param(
         [System.Collections.Generic.Dictionary[string, object]]$Folders,
@@ -104,7 +177,11 @@ function Get-FileSystemLeafNames {
     if ($root -isnot [System.IO.DirectoryInfo]) {
         throw "Путь не является каталогом: $RootPath"
     }
+    if ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Обход ссылок и точек повторной обработки не поддерживается: $($root.FullName)"
+    }
 
+    $ignore = Get-FileSystemScanIgnore -Root $root
     $folders = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
     $pending = [System.Collections.Generic.Stack[object]]::new()
     $pending.Push(@{
@@ -118,8 +195,16 @@ function Get-FileSystemLeafNames {
         $entry = $pending.Pop()
         $folder = $entry.Folder
         $isRoot = $folder.FullName -eq $root.FullName
+        $skipTree = $ignore.Subtrees.Contains($entry.RelativePath)
+        $skipFolder = $skipTree -or $ignore.Folders.Contains($entry.RelativePath)
         if ($Log) {
-            Write-Host ($entry.LinePrefix + $folder.Name)
+            $suffix = if ($skipTree) { ' [исключено поддерево]' }
+            elseif ($skipFolder) { ' [исключена папка]' }
+            else { '' }
+            Write-Host ($entry.LinePrefix + $folder.Name + $suffix)
+        }
+        if ($skipTree) {
+            continue
         }
 
         if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -127,7 +212,7 @@ function Get-FileSystemLeafNames {
         }
         $children = @(Get-ChildItem -LiteralPath $folder.FullName -Directory -Force)
         if ($children.Count -eq 0) {
-            if (-not $isRoot) {
+            if (-not $isRoot -and -not $skipFolder) {
                 $firstFile = Get-ChildItem -LiteralPath $folder.FullName -File -Force |
                     Select-Object -First 1
                 if ($null -ne $firstFile) {
@@ -240,12 +325,82 @@ function Open-MtpFolder {
     }
 }
 
+function Get-MtpScanIgnore {
+    param($Mtp)
+
+    $source = $Mtp.FullPath + '\.scanignore'
+    $items = @($Mtp.Folder.Items() | Where-Object { $_.Name -eq '.scanignore' })
+    if ($items.Count -eq 0) {
+        return (ConvertTo-ScanIgnoreRules -Source $source)
+    }
+    if ($items.Count -ne 1 -or $items[0].IsFolder) {
+        throw "Ожидается один файл правил исключения: $source"
+    }
+
+    $file = $items[0]
+    $size = $file.Size
+    if ($null -eq $size -or [long]$size -lt 0) {
+        throw "Не удалось определить размер файла правил: $source"
+    }
+
+    $directory = [IO.Path]::Combine([IO.Path]::GetTempPath(), [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($directory)
+    try {
+        $destination = $Mtp.Shell.NameSpace($directory)
+        if ($null -eq $destination) {
+            throw "Не удалось открыть временный каталог: $directory"
+        }
+
+        $localPath = Join-Path $directory ([string]$file.Name)
+        # CopyHere не сообщает о завершении операции. Проверяем размер и доступность файла.
+        [void]$destination.CopyHere($file, 1028)
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($timer.Elapsed.TotalSeconds -lt 30) {
+            try {
+                $stream = [IO.File]::Open($localPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+            }
+            catch [IO.IOException] {
+                Start-Sleep -Milliseconds 100
+                continue
+            }
+
+            try {
+                if ($stream.Length -eq $size) {
+                    $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false, $true), $true)
+                    try {
+                        $lines = @($reader.ReadToEnd() -split '\r\n|\n|\r')
+                    }
+                    finally {
+                        $reader.Dispose()
+                    }
+                    return (ConvertTo-ScanIgnoreRules -Lines $lines -Source $source)
+                }
+            }
+            finally {
+                $stream.Dispose()
+            }
+            Start-Sleep -Milliseconds 100
+        }
+
+        throw "Не удалось прочитать файл правил с MTP-устройства за 30 секунд: $source"
+    }
+    finally {
+        try {
+            Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Не удалось удалить временный каталог: $directory"
+        }
+    }
+}
+
 function Add-MtpLeafNames {
     param(
         $Folder,
         [string]$Name,
         [string]$FullPath,
         [System.Collections.Generic.Dictionary[string, object]]$Folders,
+        [hashtable]$Ignore,
         [string]$RelativePath = '',
         [string]$Prefix = '',
         [switch]$IsRoot
@@ -261,7 +416,7 @@ function Add-MtpLeafNames {
         }
     })
     if ($sub.Count -eq 0) {
-        if (-not $IsRoot -and $hasFile) {
+        if (-not $IsRoot -and $hasFile -and -not $Ignore.Folders.Contains($RelativePath)) {
             Add-LeafFolder -Folders $Folders -Name $Name -RelativePath $RelativePath -FullPath $FullPath
         }
         return
@@ -283,14 +438,22 @@ function Add-MtpLeafNames {
             $childName
         }
         $branch = Get-TreeBranch -Prefix $Prefix -IsLast ($index -eq $sub.Count)
+        $skipTree = $Ignore.Subtrees.Contains($childRelativePath)
         if ($Log) {
-            Write-Host ($branch.LinePrefix + $childName)
+            $suffix = if ($skipTree) { ' [исключено поддерево]' }
+            elseif ($Ignore.Folders.Contains($childRelativePath)) { ' [исключена папка]' }
+            else { '' }
+            Write-Host ($branch.LinePrefix + $childName + $suffix)
         }
+        if ($skipTree) {
+            continue
+        }
+
         $childFolder = $item.GetFolder
         if ($null -eq $childFolder) {
             throw "Не удалось открыть MTP-папку: $childPath"
         }
-        Add-MtpLeafNames -Folder $childFolder -Name $childName -FullPath $childPath -Folders $Folders -RelativePath $childRelativePath -Prefix $branch.ChildPrefix
+        Add-MtpLeafNames -Folder $childFolder -Name $childName -FullPath $childPath -Folders $Folders -Ignore $Ignore -RelativePath $childRelativePath -Prefix $branch.ChildPrefix
     }
 }
 
@@ -300,11 +463,12 @@ function Get-MtpLeafNames {
     $mtp = $null
     try {
         $mtp = Open-MtpFolder -RootPath $RootPath
+        $ignore = Get-MtpScanIgnore -Mtp $mtp
         $folders = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
         if ($Log) {
             Write-Host $mtp.RootName
         }
-        Add-MtpLeafNames -Folder $mtp.Folder -Name $mtp.RootName -FullPath $mtp.FullPath -Folders $folders -IsRoot
+        Add-MtpLeafNames -Folder $mtp.Folder -Name $mtp.RootName -FullPath $mtp.FullPath -Folders $folders -Ignore $ignore -IsRoot
         return ,$folders
     }
     catch {
