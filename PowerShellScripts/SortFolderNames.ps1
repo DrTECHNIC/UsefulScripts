@@ -6,10 +6,15 @@
 .DESCRIPTION
     Читает имена из текстового файла (по одному имени в строке). Ищет
     соответствующие папки в SortPath рекурсивно, без учёта регистра.
-    Если одно имя встречается в нескольких папках, используется первый
-    найденный путь. Поиск прекращается, когда найдены все имена.
-    Сортирует по полным путям в следующем порядке: спецсимволы, цифры,
+    Если одно имя встречается в нескольких папках, используется путь
+    к самой глубоко вложенной папке. При равной глубине сохраняется
+    первый найденный путь. Обход выполняется до конца.
+    Сортирует по полным путям в следующем порядке: спецсимволы, числа,
     английский алфавит, русский алфавит (Ё после Е), остальные алфавиты.
+    Пробел следует за остальными спецсимволами. Последовательности цифр
+    сравниваются как целые неотрицательные числа в любой части пути.
+    При равных числовых значениях первым идёт число с меньшим количеством
+    ведущих нулей (2, 02, 002).
     Регистр букв не учитывается. Прочие буквы упорядочиваются по коду Unicode.
     Имена, для которых путь не найден, сортируются по имени.
     С флагом ShortNames после сортировки сохраняются кратчайшие начала имён,
@@ -227,6 +232,31 @@ function Get-SortKey {
     $Text = $Text.Normalize([Text.NormalizationForm]::FormC)
     $builder = [Text.StringBuilder]::new()
     for ($index = 0; $index -lt $Text.Length; $index += $length) {
+        $digit = [Globalization.CharUnicodeInfo]::GetDecimalDigitValue($Text, $index)
+        if ($digit -ge 0) {
+            $digits = [Text.StringBuilder]::new()
+            $end = $index
+            while ($digit -ge 0) {
+                [void]$digits.Append([char](0x30 + $digit))
+                $end += if ([char]::IsSurrogatePair($Text, $end)) { 2 } else { 1 }
+                if ($end -ge $Text.Length) {
+                    break
+                }
+                $digit = [Globalization.CharUnicodeInfo]::GetDecimalDigitValue($Text, $end)
+            }
+
+            $number = $digits.ToString().TrimStart([char]0x30)
+            if ($number.Length -eq 0) {
+                $number = '0'
+            }
+
+            $leadingZeros = $digits.Length - $number.Length
+            # Сначала сравнивается числовое значение, затем количество ведущих нулей.
+            [void]$builder.AppendFormat([Globalization.CultureInfo]::InvariantCulture, '1{0:D10}{1}{2:D10}', $number.Length, $number, $leadingZeros)
+            $length = $end - $index
+            continue
+        }
+
         $length = if ([char]::IsSurrogatePair($Text, $index)) { 2 } else { 1 }
         $code = if ($length -eq 2) {
             [char]::ConvertToUtf32($Text, $index)
@@ -256,10 +286,6 @@ function Get-SortKey {
             $group = 2
             $weight = $code - 0x0041
         }
-        elseif ([char]::IsDigit($Text, $index)) {
-            $group = 1
-            $weight = [Globalization.CharUnicodeInfo]::GetDecimalDigitValue($Text, $index)
-        }
         elseif ([char]::IsLetter($Text, $index)) {
             $group = 4
             $upper = $Text.Substring($index, $length).ToUpperInvariant()
@@ -267,7 +293,7 @@ function Get-SortKey {
         }
         else {
             $group = 0
-            $weight = $code
+            $weight = if ($code -eq 0x20) { 0x110000 } else { $code }
         }
 
         # Семь разрядов охватывают все кодовые точки Unicode, включая дополнительные плоскости.
@@ -342,20 +368,29 @@ function Get-ShortFolderNames {
 }
 
 function Add-FolderMatch {
-    param([string]$Name, [string]$Path)
+    param([string]$Name, [string]$Path, [int]$Depth)
 
-    if ($nameSet.Contains($Name) -and -not $map.ContainsKey($Name)) {
-        $map.Add($Name, $Path)
+    if (-not $nameSet.Contains($Name)) {
+        return
+    }
+
+    if (-not $map.ContainsKey($Name) -or $Depth -gt $map[$Name].Depth) {
+        $map[$Name] = [pscustomobject]@{
+            Path = $Path
+            Depth = $Depth
+        }
     }
 }
 
 function Find-LocalFolderPaths {
     param([IO.DirectoryInfo]$Root)
 
-    $pending = [System.Collections.Generic.Stack[IO.DirectoryInfo]]::new()
-    $pending.Push($Root)
+    $pending = [System.Collections.Generic.Stack[object]]::new()
+    $pending.Push(@{ Folder = $Root; Depth = 0 })
     while ($pending.Count -gt 0) {
-        $folder = $pending.Pop()
+        $entry = $pending.Pop()
+        $folder = $entry.Folder
+        $childDepth = $entry.Depth + 1
         $children = @(Get-ChildItem -LiteralPath $folder.FullName -Directory -Force)
         $stats.Visited++
 
@@ -364,23 +399,21 @@ function Find-LocalFolderPaths {
                 Write-Warning "Пропущена ссылка или точка повторной обработки: $($child.FullName)"
                 continue
             }
-            Add-FolderMatch -Name $child.Name -Path $child.FullName
-            if ($map.Count -eq $nameSet.Count) {
-                return
-            }
+            Add-FolderMatch -Name $child.Name -Path $child.FullName -Depth $childDepth
         }
         for ($i = $children.Count - 1; $i -ge 0; $i--) {
             if (-not ($children[$i].Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                $pending.Push($children[$i])
+                $pending.Push(@{ Folder = $children[$i]; Depth = $childDepth })
             }
         }
     }
 }
 
 function Invoke-SortWalk {
-    param($Folder, [string]$RelPath)
+    param($Folder, [string]$RelPath, [int]$Depth = 0)
 
     $stats.Visited++
+    $childDepth = $Depth + 1
 
     foreach ($item in $Folder.Items()) {
         if (-not $item.IsFolder) {
@@ -388,19 +421,13 @@ function Invoke-SortWalk {
         }
 
         $childRel = $RelPath + '\' + $item.Name
-        Add-FolderMatch -Name $item.Name -Path $childRel
-        if ($map.Count -eq $nameSet.Count) {
-            return
-        }
+        Add-FolderMatch -Name $item.Name -Path $childRel -Depth $childDepth
 
         $childFolder = $item.GetFolder
         if ($null -eq $childFolder) {
             throw "Не удалось открыть MTP-папку: $childRel"
         }
-        Invoke-SortWalk -Folder $childFolder -RelPath $childRel
-        if ($map.Count -eq $nameSet.Count) {
-            return
-        }
+        Invoke-SortWalk -Folder $childFolder -RelPath $childRel -Depth $childDepth
     }
 }
 
@@ -426,7 +453,7 @@ try {
         [void]$nameSet.Add($name)
     }
 
-    $map = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $map = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
     $stats = @{ Visited = 0 }
 
     if ($nameSet.Count -gt 0) {
@@ -452,7 +479,7 @@ try {
     $missing = @($nameSet | Where-Object { -not $map.ContainsKey($_) } | Sort-Object -Property @{ Expression = { Get-SortKey $_ } })
     $index = 0
     $records = foreach ($name in $names) {
-        $fullPath = if ($map.ContainsKey($name)) { $map[$name] } else { $name }
+        $fullPath = if ($map.ContainsKey($name)) { $map[$name].Path } else { $name }
         [pscustomobject]@{
             Name = $name
             Key = Get-SortKey $fullPath
@@ -473,7 +500,7 @@ try {
         Write-Host 'Итоги' -ForegroundColor Magenta
         Write-Host "Прочитано имён: $($names.Count)"
         Write-Host "Просмотрено папок: $($stats.Visited)"
-        Write-Host "Найдено уникальных имён: $($map.Count)/$($nameSet.Count)"
+        Write-Host "Найдено уникальных имён: $($map.psbase.Count)/$($nameSet.Count)"
         Write-Host "Не найдено уникальных имён: $($missing.Count)"
         if ($missing.Count -gt 0) {
             Write-Host 'Не найденные имена отсортированы по собственному имени:' -ForegroundColor DarkYellow
